@@ -143,7 +143,8 @@ impl<R: JjRunner> Jj<R> {
         Ok(version::parse(&output))
     }
 
-    /// List bookmarks matching the given revset.
+    /// List bookmarks matching the given revset, snapshotting working-copy
+    /// changes before the graph's subsequent read-only queries.
     pub async fn get_my_bookmarks(&self, revset: &str) -> Result<Vec<Bookmark>, JjError> {
         self.run_parsed(
             &["bookmark", "list", "-r", revset, "-T", BOOKMARK_TEMPLATE],
@@ -188,6 +189,7 @@ impl<R: JjRunner> Jj<R> {
                 "--no-graph",
                 "--limit",
                 "100",
+                "--ignore-working-copy",
                 "-T",
                 LOG_TEMPLATE,
             ],
@@ -292,6 +294,7 @@ impl<R: JjRunner> Jj<R> {
     ///
     /// These are the tips of branches that may not have bookmarks yet.
     /// Used to discover unbookmarked changes beyond the last bookmark.
+    /// Call after `get_my_bookmarks` has snapshotted the working copy.
     pub async fn get_heads(&self, revset: &str) -> Result<Vec<LogEntry>, JjError> {
         self.run_parsed(
             &[
@@ -301,6 +304,7 @@ impl<R: JjRunner> Jj<R> {
                 "--no-graph",
                 "--limit",
                 "100",
+                "--ignore-working-copy",
                 "-T",
                 LOG_TEMPLATE,
             ],
@@ -814,6 +818,7 @@ mod tests {
             "--no-graph",
             "--limit",
             "100",
+            "--ignore-working-copy",
             "-T",
             LOG_TEMPLATE,
         ])));
@@ -842,6 +847,7 @@ mod tests {
                 assert_eq!(args[0], "bookmark");
                 assert_eq!(args[1], "list");
                 assert_eq!(args[3], "custom-revset");
+                assert!(!args.contains(&"--ignore-working-copy"));
                 Ok(r#"{"name":"my-feature","target":{"commit_id":"abc","parents":[],"change_id":"xyz","description":"feat","author":{"name":"A","email":"a@b.c","timestamp":"T"},"committer":{"name":"A","email":"a@b.c","timestamp":"T"}}}"#.to_string())
             },
         };
@@ -1036,6 +1042,7 @@ mod tests {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
                 assert_eq!(args[0], "log");
+                assert!(args.contains(&"--ignore-working-copy"));
                 // Check the revset is constructed correctly
                 let revset = args[2];
                 assert!(revset.contains(".."));
@@ -1076,6 +1083,7 @@ mod tests {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
                 assert_eq!(args[0], "log");
+                assert!(args.contains(&"--ignore-working-copy"));
                 assert_eq!(args[2], "custom-heads-revset");
                 Ok(r#"{"commit":{"commit_id":"h1","parents":["c_a"],"change_id":"ch_h1","description":"unbookmarked head","author":{"name":"A","email":"a@b.c","timestamp":"T"},"committer":{"name":"A","email":"a@b.c","timestamp":"T"}},"local_bookmarks":[],"immutable":false,"short_change_id":"ch_h"}"#.to_string())
             },
