@@ -46,8 +46,10 @@ Stacks whose PRs are all new publish their bookmarks in one `jj git push` before
 Stacks containing existing PRs keep trunk-to-tip push/base-update ordering to avoid transient empty diffs.
 If a batch push fails, its local bookmarks are retained because some remote branches may already have changed;
 the diagnostic code is `stakk::submit::batch_push_failed`.
-Title updates run concurrently after branch publication and PR base updates,
+Missing PR creation and title updates run concurrently after branch publication and PR base updates,
 so metadata writes do not delay the ordered push/base-update sequence.
+Results retain trunk-to-tip stack order even when requests finish out of order;
+native-stack reconciliation waits until all required PRs exist.
 
 ## Debugging jj parse errors
 
