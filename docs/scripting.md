@@ -33,6 +33,13 @@ That is what an empty selection looks like when a shell substitution expands to 
 
 ## Concurrent submission operations
 
+Execution reports five numbered phases: preparation, publication/base updates, PR creation/title sync,
+native-stack reconciliation, and body/stack-artifact updates.
+The terminal spinner counts finished workflows, not requests merely started;
+a batch push reports the number of bookmarks being published without pretending they finish individually.
+When output is redirected, phase boundaries are printed as ordinary lines.
+Permanent messages use real newlines, without padding to the terminal width, so resizing does not join them together.
+
 Independent forge operations run concurrently, with at most eight in flight per phase.
 Each phase waits for every operation to finish before reporting an error;
 a failed submission can therefore have completed some of its writes.

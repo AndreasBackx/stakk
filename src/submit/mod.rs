@@ -16,6 +16,7 @@ use miette::Diagnostic;
 use thiserror::Error;
 
 use self::progress::ProgressOutput;
+use self::progress::completed;
 use crate::cli::submit::NativeStacks;
 use crate::cli::submit::PrMode;
 use crate::cli::submit::SyncPrContent;
@@ -873,6 +874,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
 ) -> Result<SubmissionResult, SubmitError> {
     let pb = indicatif::ProgressBar::new_spinner();
     pb.enable_steady_tick(std::time::Duration::from_millis(120));
+    pb.phase(1, "Preparing bookmarks and native stacks...", None);
 
     // Check every pending name against the repo before creating any of them.
     // Selection already rejects taken names, but the repo can change in
@@ -983,6 +985,22 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
         };
         let (creation_result, ()) = tokio::join!(create_bookmarks, dissolve_native);
         creation_result?;
+        pb.phase_done();
+        let publish_steps = plan
+            .bookmark_plans
+            .iter()
+            .filter(|bp| bp.needs_push)
+            .count()
+            + plan
+                .bookmark_plans
+                .iter()
+                .filter(|bp| bp.needs_base_update)
+                .count();
+        pb.phase(
+            2,
+            "Publishing branches and updating PR bases...",
+            Some(publish_steps),
+        );
 
         // Only brand-new PR stacks take the batch path. Existing PRs may need
         // push/base-update interleaving even when their planned bases match.
@@ -1009,6 +1027,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                     bookmarks: names.iter().map(|name| (*name).to_string()).collect(),
                     source,
                 })?;
+            pb.inc(names.len() as u64);
         }
 
         // Preserve trunk-to-leaf push/base-update ordering for existing PRs
@@ -1023,6 +1042,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                         source,
                     })?;
                 published_or_uncertain.insert(bp.bookmark_name.clone());
+                pb.inc(1);
             }
 
             if bp.needs_base_update
@@ -1035,46 +1055,66 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                     .map_err(|source| {
                         SubmitError::base_update_failed(bp.bookmark_name.clone(), source)
                     })?;
+                pb.inc(1);
             }
         }
 
         // Every head and base branch is published before any new PR is
         // created. Title writes share this phase's concurrency bound.
-        pb.set_message("Creating PRs and syncing titles...");
-        let pr_results = collect_forge_results(plan.bookmark_plans.iter().map(|bp| async move {
-            if let Some(existing) = &bp.existing_pr {
-                if bp.needs_title_sync {
-                    forge
-                        .update_pr_title(existing.number, &bp.title)
-                        .await
-                        .map_err(|source| SubmitError::TitleSyncFailed {
-                            pr_number: existing.number,
-                            bookmark: bp.bookmark_name.clone(),
-                            source,
-                        })?;
-                }
-                Ok(existing.clone())
-            } else {
-                forge
-                    .create_pr(CreatePrParams {
-                        title: bp.title.clone(),
-                        head: bp.bookmark_name.clone(),
-                        base: bp.base.clone(),
-                        body: bp.body.clone(),
-                        draft: plan.pr_mode == PrMode::Draft,
-                    })
-                    .await
-                    .map_err(|source| SubmitError::PrCreateFailed {
-                        bookmark: bp.bookmark_name.clone(),
-                        source,
-                    })
-            }
-        }))
+        pb.phase_done();
+        pb.phase(
+            3,
+            "Creating PRs and syncing titles...",
+            Some(plan.bookmark_plans.len()),
+        );
+        let pr_results = collect_forge_results(
+            plan.bookmark_plans
+                .iter()
+                .map(|bp| async move {
+                    if let Some(existing) = &bp.existing_pr {
+                        if bp.needs_title_sync {
+                            forge
+                                .update_pr_title(existing.number, &bp.title)
+                                .await
+                                .map_err(|source| SubmitError::TitleSyncFailed {
+                                    pr_number: existing.number,
+                                    bookmark: bp.bookmark_name.clone(),
+                                    source,
+                                })?;
+                        }
+                        Ok(existing.clone())
+                    } else {
+                        forge
+                            .create_pr(CreatePrParams {
+                                title: bp.title.clone(),
+                                head: bp.bookmark_name.clone(),
+                                base: bp.base.clone(),
+                                body: bp.body.clone(),
+                                draft: plan.pr_mode == PrMode::Draft,
+                            })
+                            .await
+                            .map_err(|source| SubmitError::PrCreateFailed {
+                                bookmark: bp.bookmark_name.clone(),
+                                source,
+                            })
+                    }
+                })
+                .map(|future| completed(&pb, future)),
+        )
         .await;
 
         // Completion order must not change stack order or its template data.
+        let mut first_error = None;
         for (bp, result) in plan.bookmark_plans.iter().zip(pr_results) {
-            let pr = result?;
+            let pr = match result {
+                Ok(pr) => pr,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    continue;
+                }
+            };
             let action = if bp.existing_pr.is_some() {
                 "Existing"
             } else {
@@ -1088,6 +1128,10 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             });
         }
 
+        pb.phase_done();
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         Ok(())
     }
     .await;
@@ -1111,6 +1155,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
     // stale server-side stack containing that PR is left alone, unless it
     // was dissolved before the push loop — by `none`'s retirement, or
     // because the PR's base changed).
+    pb.phase(4, "Reconciling native stack...", None);
     let (native_state, native_err) = match native {
         // `ignore` never touches the stack API, and `none` retired the
         // standing stacks before the push loop.
@@ -1154,8 +1199,10 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             }
         }
     };
+    pb.phase_done();
 
     let effective = resolve_placement(placement, native_state);
+    pb.phase(5, "Updating PR bodies and stack artifacts...", None);
 
     // Body syncs, in one pass for every placement. Skipped only when the
     // body-splice phase below covers them — a body-resolved placement on a
@@ -1188,10 +1235,17 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             })
             .collect();
         if !sync_futures.is_empty() {
-            pb.set_message("Syncing PR bodies...");
-            for result in collect_forge_results(sync_futures).await {
+            pb.phase(5, "Syncing PR bodies...", Some(sync_futures.len()));
+            for result in collect_forge_results(
+                sync_futures
+                    .into_iter()
+                    .map(|future| completed(&pb, future)),
+            )
+            .await
+            {
                 result?;
             }
+            pb.phase_done();
         }
     }
 
@@ -1207,7 +1261,11 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
 
     if effective == EffectivePlacement::Ignore {
     } else if cleanup_only {
-        pb.set_message("Cleaning up stack artifacts...");
+        pb.phase(
+            5,
+            "Cleaning up stack artifacts...",
+            Some(stack_entries.len()),
+        );
         let cleanup_futures: Vec<_> = stack_entries
             .iter()
             .enumerate()
@@ -1226,7 +1284,12 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                 }
             })
             .collect();
-        let results = collect_forge_results(cleanup_futures).await;
+        let results = collect_forge_results(
+            cleanup_futures
+                .into_iter()
+                .map(|future| completed(&pb, future)),
+        )
+        .await;
         let mut cleaned = 0usize;
         for result in results {
             if result? {
@@ -1237,7 +1300,11 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             pb.print_line(format!("  Removed stale stack info from {cleaned} PR(s)."));
         }
     } else if stack_entries.len() > 1 {
-        pb.set_message("Updating stack comments...");
+        pb.phase(
+            5,
+            "Updating stack comments/bodies...",
+            Some(stack_entries.len()),
+        );
         let comment_data = StackCommentData {
             version: 0,
             stack: stack_entries.clone(),
@@ -1325,7 +1392,12 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                         }
                     })
                     .collect();
-                let comment_results = collect_forge_results(comment_futures).await;
+                let comment_results = collect_forge_results(
+                    comment_futures
+                        .into_iter()
+                        .map(|future| completed(&pb, future)),
+                )
+                .await;
                 for result in comment_results {
                     result?;
                 }
@@ -1384,7 +1456,12 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                             }
                         })
                         .collect();
-                let body_results = collect_forge_results(body_futures).await;
+                let body_results = collect_forge_results(
+                    body_futures
+                        .into_iter()
+                        .map(|future| completed(&pb, future)),
+                )
+                .await;
                 for result in body_results {
                     result?;
                 }
@@ -1399,6 +1476,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
         }
     }
 
+    pb.phase_done();
     pb.finish_and_clear();
 
     // A reconcile failure under `--native-stacks on` fails the submit —
