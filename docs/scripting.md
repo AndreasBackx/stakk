@@ -31,6 +31,13 @@ and what a program may rely on across releases in `stakk docs stability`.
 `stakk submit` with no selection flags means the TUI; without a terminal that is `stakk::not_interactive`, exit `1`.
 That is what an empty selection looks like when a shell substitution expands to nothing.
 
+## Concurrent submission operations
+
+Independent forge operations run concurrently, with at most eight per phase.
+Each phase waits for every operation to finish before reporting an error;
+a failed submission can therefore have completed some of its writes.
+Re-run the submission to converge on the requested state.
+
 ## Debugging jj parse errors
 
 `stakk::jj::parse_error` includes the jj command that produced the unparseable output,
