@@ -98,6 +98,10 @@ heads_revset = "heads((mine() ~ empty() ~ immutable()) & trunk()..)"
 # or "all"
 sync_pr_content = "all"
 
+# Reconcile identical local changes already landed in fetched trunk
+# before submission (default: false). See `stakk docs landed`.
+sync_landed = false
+
 # Commit trailers in PR bodies: "keep" (default) or "strip"
 trailers = "strip"
 
@@ -156,6 +160,7 @@ Tokens are resolved per host and never sent across hosts: `stakk docs auth`.
 | `STAKK_NATIVE_STACKS` | `on`, `auto`, `none` or `ignore` (default) (overridden by `--native-stacks`) |
 | `STAKK_AUTO_PREFIX` | Prefix for auto-generated bookmark names (overridden by `--auto-prefix`) |
 | `STAKK_SYNC_PR_CONTENT` | `none` (default), `title`, `body` or `all` (overridden by `--sync-pr-content`) |
+| `STAKK_SYNC_LANDED` | Reconcile a landed local prefix: `false` (default) or `true` (overridden by `--sync-landed`) |
 | `STAKK_TRAILERS` | `keep` (default) or `strip` (overridden by `--trailers`) |
 | `STAKK_BOOKMARK_COMMAND` | Shell command for custom bookmark names (overridden by `--bookmark-command`) |
 | `STAKK_BOOKMARKS_REVSET` | Revset for discovering bookmarks (overridden by `--bookmarks-revset`) |

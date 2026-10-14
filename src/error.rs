@@ -12,6 +12,10 @@ use crate::submit::SubmitError;
 /// Errors that can occur in stakk.
 #[derive(Debug, Error, Diagnostic)]
 pub enum StakkError {
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Landed(#[from] crate::jj::landed::LandedError),
+
     /// An error from interacting with the jj CLI.
     #[error(transparent)]
     #[diagnostic(transparent)]

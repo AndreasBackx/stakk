@@ -4,6 +4,7 @@
 //! git calls, no `git2`, no `gix`. Always pass `--config 'ui.paginate=never'`
 //! to avoid pager issues.
 
+pub mod landed;
 pub mod remote;
 pub mod runner;
 pub mod types;

@@ -302,7 +302,53 @@ async fn run_submission<F: Forge>(
         )
     };
     let (analysis, bookmark_creations) = match selection {
-        Some(result) => {
+        Some(mut result) => {
+            if args.sync_landed
+                && let Some(landed) = jj.plan_landed(&result.path).await?
+            {
+                println!(
+                    "{} change(s) already landed; rebase the remaining stack onto trunk and \
+                     remove redundant local copies.",
+                    landed.local.len()
+                );
+                if args.dry_run {
+                    println!(
+                        "DRY RUN — no changes will be made. Re-run without --dry-run to reconcile \
+                         before submission planning."
+                    );
+                    return Ok(());
+                }
+                jj.apply_landed(&landed).await?;
+                result
+                    .assignments
+                    .retain(|a| !landed.change_ids.contains(&a.change_id));
+                if result.assignments.is_empty() {
+                    println!("All selected changes already landed; nothing to submit.");
+                    return Ok(());
+                }
+                let tip = result.path.last().unwrap().change_id.clone();
+                let refreshed = graph::build_change_graph(
+                    &jj,
+                    &args.revset.bookmarks_revset,
+                    &args.revset.heads_revset,
+                )
+                .await?;
+                result.path = refreshed
+                    .stacks
+                    .iter()
+                    .find_map(|stack| {
+                        let commits: Vec<_> = stack.commits_trunk_to_tip().cloned().collect();
+                        commits
+                            .iter()
+                            .position(|c| c.change_id == tip)
+                            .map(|index| commits[..=index].to_vec())
+                    })
+                    .ok_or_else(|| {
+                        crate::jj::landed::LandedError::Unsafe(
+                            "selected tip is no longer in the refreshed graph".into(),
+                        )
+                    })?;
+            }
             let analysis = submit::analysis_from_selection(
                 &result.path,
                 &result.assignments,

@@ -225,6 +225,9 @@ fn apply_global_defaults(config: &Config, mut cmd: Command) -> Command {
 }
 
 fn apply_submit_defaults(config: &Config, mut cmd: Command) -> Command {
+    if let Some(sync_landed) = config.sync_landed {
+        cmd = set_default(cmd, "sync_landed", &sync_landed.to_string());
+    }
     if let Some(ref remote) = config.remote {
         cmd = set_default(cmd, "remote", remote);
     }
@@ -693,6 +696,41 @@ mod tests {
     // -- sync_pr_content tests --
 
     #[test]
+    fn sync_landed_default_disabled() {
+        let cli = parse_with_config(Config::default(), &["stakk", "submit"]);
+        assert!(!submit_args(&cli).sync_landed);
+    }
+
+    #[test]
+    fn sync_landed_config_enabled() {
+        let cli = parse_with_config(
+            Config {
+                sync_landed: Some(true),
+                ..Default::default()
+            },
+            &["stakk", "submit"],
+        );
+        assert!(submit_args(&cli).sync_landed);
+    }
+
+    #[test]
+    fn sync_landed_cli_overrides_config() {
+        let cli = parse_with_config(
+            Config {
+                sync_landed: Some(true),
+                ..Default::default()
+            },
+            &["stakk", "submit", "--sync-landed=false"],
+        );
+        assert!(!submit_args(&cli).sync_landed);
+        let cli = parse_with_config(
+            Config::default(),
+            &["stakk", "submit", "--sync-landed", "--new", "@"],
+        );
+        assert!(submit_args(&cli).sync_landed);
+    }
+
+    #[test]
     fn sync_pr_content_default_none() {
         let cli = parse_with_config(Config::default(), &["stakk", "submit"]);
         assert_eq!(
@@ -906,6 +944,7 @@ template_path = "/path/to/template.jinja"
 stack_placement = "body"
 native_stacks = "on"
 sync_pr_content = "all"
+sync_landed = true
 trailers = "strip"
 auto_prefix = "gb-"
 bookmark_command = "my-command"
@@ -929,6 +968,7 @@ heads_revset = "heads(all())"
         );
         assert_eq!(config.stack_placement, Some(StackPlacement::Body));
         assert_eq!(config.native_stacks, Some(NativeStacks::On));
+        assert_eq!(config.sync_landed, Some(true));
         assert_eq!(
             config.sync_pr_content,
             Some(crate::cli::submit::SyncPrContent::All),

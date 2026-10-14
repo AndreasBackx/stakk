@@ -20,6 +20,10 @@ fn jj(dir: &Path, args: &[&str]) -> String {
 }
 
 fn fixture(edited: bool) -> tempfile::TempDir {
+    fixture_count(edited, 1)
+}
+
+fn fixture_count(edited: bool, count: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("jj.toml"),
@@ -35,6 +39,14 @@ fn fixture(edited: bool) -> tempfile::TempDir {
     );
     jj(dir.path(), &["new", "-m", "landed"]);
     fs::write(dir.path().join("feature"), "landed\n").unwrap();
+    let root = jj(
+        dir.path(),
+        &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
+    );
+    for index in 1..count {
+        jj(dir.path(), &["new", "-m", &format!("landed {index}")]);
+        fs::write(dir.path().join(format!("feature-{index}")), "landed\n").unwrap();
+    }
     let landed = jj(
         dir.path(),
         &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
@@ -49,21 +61,41 @@ fn fixture(edited: bool) -> tempfile::TempDir {
         dir.path(),
         &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
     );
-    jj(dir.path(), &["rebase", "-r", &landed, "-d", &other]);
-    jj(dir.path(), &["edit", &change]);
+    jj(dir.path(), &["rebase", "--source", &root, "-d", &other]);
+    let merged = jj(
+        dir.path(),
+        &["log", "--no-graph", "-r", &change, "-T", "commit_id"],
+    );
+    jj(dir.path(), &["edit", &landed]);
     if edited {
         fs::write(dir.path().join("feature"), "local-only edit\n").unwrap();
     }
     jj(dir.path(), &["new", "-m", "remaining"]);
     fs::write(dir.path().join("remaining"), "remaining\n").unwrap();
     jj(dir.path(), &["new"]);
-    jj(dir.path(), &["bookmark", "create", "main", "-r", &landed]);
+    jj(dir.path(), &["bookmark", "create", "main", "-r", &merged]);
+    let remote = tempfile::tempdir().unwrap();
+    jj(remote.path(), &["git", "init", "--no-colocate"]);
     jj(
         dir.path(),
         &[
             "git",
             "remote",
             "add",
+            "origin",
+            remote.path().join(".jj/repo/store/git").to_str().unwrap(),
+        ],
+    );
+    jj(
+        dir.path(),
+        &["git", "push", "--remote", "origin", "--bookmark", "main"],
+    );
+    jj(
+        dir.path(),
+        &[
+            "git",
+            "remote",
+            "set-url",
             "origin",
             "https://github.com/example/test.git",
         ],
@@ -73,7 +105,20 @@ fn fixture(edited: bool) -> tempfile::TempDir {
 }
 
 fn submit(dir: &Path, dry_run: bool) -> std::process::Output {
+    submit_at(dir, dry_run, "@-")
+}
+
+fn submit_at(dir: &Path, dry_run: bool, revision: &str) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_stakk"));
+    for (name, _) in std::env::vars() {
+        if name.starts_with("STAKK_")
+            || name.starts_with("GH_")
+            || name.starts_with("GITHUB_")
+            || name == "FORGEJO_TOKEN"
+        {
+            cmd.env_remove(name);
+        }
+    }
     cmd.current_dir(dir)
         .env("JJ_CONFIG", dir.join("jj.toml"))
         .env("STAKK_CONFIG", dir.join("stakk.toml"))
@@ -84,7 +129,7 @@ fn submit(dir: &Path, dry_run: bool) -> std::process::Output {
             "submit",
             "--sync-landed",
             "--new",
-            "@-",
+            revision,
         ]);
     if dry_run {
         cmd.arg("--dry-run");
@@ -126,4 +171,134 @@ fn landed_prefix_preserves_local_only_edits() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(jj(dir.path(), &["file", "show", "-r", "@-", "feature"]).contains("local-only edit"));
+}
+
+#[test]
+fn reconciliation_keeps_trunk_and_rebases_unselected_descendants() {
+    let dir = fixture(false);
+    jj(dir.path(), &["bookmark", "create", "remaining", "-r", "@-"]);
+    let trunk = jj(
+        dir.path(),
+        &["log", "--no-graph", "-r", "main", "-T", "commit_id"],
+    );
+    let output = submit_at(dir.path(), false, "@--");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("All selected changes already landed")
+    );
+    assert_eq!(
+        trunk,
+        jj(
+            dir.path(),
+            &["log", "--no-graph", "-r", "main", "-T", "commit_id"]
+        )
+    );
+    assert!(
+        jj(
+            dir.path(),
+            &["log", "--no-graph", "-r", "divergent()", "-T", "commit_id"]
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        jj(
+            dir.path(),
+            &["log", "--no-graph", "-r", "remaining-", "-T", "commit_id"]
+        ),
+        trunk
+    );
+    assert_eq!(
+        jj(
+            dir.path(),
+            &["file", "show", "-r", "remaining", "remaining"]
+        ),
+        "remaining"
+    );
+    assert_eq!(
+        jj(
+            dir.path(),
+            &["file", "show", "-r", "remaining", "unrelated"]
+        ),
+        "base difference"
+    );
+}
+
+#[test]
+fn reconciliation_refuses_referenced_local_copies() {
+    let dir = fixture(false);
+    jj(
+        dir.path(),
+        &["bookmark", "create", "keep-local", "-r", "@--"],
+    );
+    let output = submit(dir.path(), true);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("still have bookmarks"));
+}
+
+#[test]
+fn reconciliation_refuses_other_branches() {
+    let dir = fixture(false);
+    jj(dir.path(), &["bookmark", "create", "remaining", "-r", "@-"]);
+    jj(dir.path(), &["new", "@--", "-m", "another branch"]);
+    fs::write(dir.path().join("sibling"), "sibling\n").unwrap();
+    jj(dir.path(), &["bookmark", "create", "sibling"]);
+    let output = submit_at(dir.path(), true, "remaining");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("another branch"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn reconciliation_handles_sixteen_landed_changes() {
+    let dir = fixture_count(false, 16);
+    let output = submit_at(dir.path(), false, "@--");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("16 change(s) already landed"));
+    assert!(
+        jj(
+            dir.path(),
+            &["log", "--no-graph", "-r", "divergent()", "-T", "commit_id"]
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        jj(dir.path(), &["file", "show", "-r", "@-", "remaining"]),
+        "remaining"
+    );
+}
+
+#[test]
+fn reconciliation_refuses_other_workspaces() {
+    let dir = fixture(false);
+    let workspace = tempfile::tempdir().unwrap();
+    jj(
+        dir.path(),
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "another",
+            "-r",
+            "@",
+            workspace.path().to_str().unwrap(),
+        ],
+    );
+    let output = submit(dir.path(), true);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("another workspace"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

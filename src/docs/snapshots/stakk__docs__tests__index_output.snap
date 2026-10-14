@@ -8,6 +8,7 @@ stakk documentation topics:
   auth        Forge authentication: tokens, hosts, and troubleshooting
   config      Config files, precedence, and environment variables
   graph       The `stakk graph` document, field by field
+  landed      Reconciling local changes already landed in trunk
   scripting   Driving stakk from a program: exit codes and a worked example
   stability   What semantic versioning covers, and what may change in any release
   template    Stack info placement and stack comment templates

@@ -54,6 +54,10 @@ Only `--config`, `--forge` and `--host` are accepted on either side.
 
 ## Previewing
 
+For divergent local copies of a landed prefix, opt in with `--sync-landed` (`stakk docs landed`).
+With `--dry-run`, a discovered prefix is previewed and the command stops before PR planning.
+Without it, stakk reconciles the history, refreshes the graph and submits only surviving selected boundaries.
+
 `--dry-run` prints the planned bookmark creations and PR actions, then stops.
 It creates no bookmark, pushes nothing and writes nothing to GitHub, though the plan phase does read GitHub.
 Not covered: a configured `--bookmark-command` still runs during selection,
