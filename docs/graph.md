@@ -7,6 +7,7 @@ summary: The `stakk graph` document, field by field.
 `stakk graph` renders the change graph: `--format=pretty` (default) for a human,
 `--format=json` and `--format=json-full` as a schema-versioned document for a machine.
 It is offline — jj only — so it needs no network or credentials.
+Graph discovery snapshots working-copy edits first, then uses read-only jj queries without repeatedly scanning files.
 
 Nothing in it has been near a forge: no PR numbers, titles, review or CI state,
 and nothing about what a push would do. stakk learns both during `stakk submit`'s plan phase,
