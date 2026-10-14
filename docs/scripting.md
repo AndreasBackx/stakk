@@ -33,12 +33,14 @@ That is what an empty selection looks like when a shell substitution expands to 
 
 ## Concurrent submission operations
 
-Independent forge operations run concurrently, with at most eight per phase.
+Independent forge operations run concurrently, with at most eight in flight per phase.
 Each phase waits for every operation to finish before reporting an error;
 a failed submission can therefore have completed some of its writes.
 Re-run the submission to converge on the requested state.
 Distinct native stacks are dissolved concurrently,
 but all required dissolutions finish before retargeting PRs or creating a replacement stack.
+Local bookmark creation overlaps native-stack preparation; both finish before pushing,
+including when creation fails and needs rollback.
 Rollback deletes bookmarks known to be unpushed in one jj command,
 falling back to individual deletion attempts if that command fails.
 
