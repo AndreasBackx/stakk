@@ -8,7 +8,9 @@ mod trailers;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
+use std::future::Future;
 
+use futures::StreamExt;
 use miette::Diagnostic;
 use thiserror::Error;
 
@@ -40,6 +42,17 @@ use crate::jj::JjError;
 use crate::jj::runner::JjRunner;
 use crate::markdown::unwrap::unwrap_markdown;
 use crate::submit::trailers::split_trailers;
+
+/// Bound forge traffic while retaining plan order and awaiting every outcome.
+/// Do not short-circuit on errors: an in-flight write may already have landed.
+const FORGE_CONCURRENCY: usize = 8;
+
+async fn collect_forge_results<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    futures::stream::iter(futures)
+        .buffered(FORGE_CONCURRENCY)
+        .collect()
+        .await
+}
 
 /// Errors from the submission pipeline.
 #[derive(Debug, Error, Diagnostic)]
@@ -636,7 +649,7 @@ pub async fn create_submission_plan<F: Forge>(
         .iter()
         .map(|name| forge.find_pr_for_branch(name))
         .collect();
-    let pr_results = futures::future::join_all(pr_futures).await;
+    let pr_results = collect_forge_results(pr_futures).await;
 
     let mut bookmark_plans = Vec::new();
 
@@ -1113,7 +1126,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             .collect();
         if !sync_futures.is_empty() {
             pb.set_message("Syncing PR bodies...");
-            for result in futures::future::join_all(sync_futures).await {
+            for result in collect_forge_results(sync_futures).await {
                 result?;
             }
         }
@@ -1150,7 +1163,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                 }
             })
             .collect();
-        let results = futures::future::join_all(cleanup_futures).await;
+        let results = collect_forge_results(cleanup_futures).await;
         let mut cleaned = 0usize;
         for result in results {
             if result? {
@@ -1249,7 +1262,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                         }
                     })
                     .collect();
-                let comment_results = futures::future::join_all(comment_futures).await;
+                let comment_results = collect_forge_results(comment_futures).await;
                 for result in comment_results {
                     result?;
                 }
@@ -1308,7 +1321,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                             }
                         })
                         .collect();
-                let body_results = futures::future::join_all(body_futures).await;
+                let body_results = collect_forge_results(body_futures).await;
                 for result in body_results {
                     result?;
                 }
@@ -1399,7 +1412,7 @@ async fn reconcile_native_stack<F: Forge>(
 ) -> Result<(), SubmitError> {
     // Query every desired PR, not just the bottom one — an upper PR held by
     // a foreign stack would otherwise make create/add fail opaquely.
-    let lookups = futures::future::join_all(desired.iter().map(|&n| forge.get_stacks_for_pr(n)));
+    let lookups = collect_forge_results(desired.iter().map(|&n| forge.get_stacks_for_pr(n)));
     let mut stacks: Vec<ForgeStack> = Vec::new();
     for result in lookups.await {
         for stack in result.map_err(wrap_stack_err)? {
@@ -1515,7 +1528,7 @@ async fn dissolve_stacks_holding<F: Forge>(
     pb: &indicatif::ProgressBar,
     describe: impl Fn(u64) -> String,
 ) {
-    let lookups = futures::future::join_all(holding.iter().map(|&n| forge.get_stacks_for_pr(n)));
+    let lookups = collect_forge_results(holding.iter().map(|&n| forge.get_stacks_for_pr(n)));
     let mut stacks: Vec<ForgeStack> = Vec::new();
     for result in lookups.await {
         match result {
@@ -1663,6 +1676,37 @@ mod tests {
     }
 
     // -- Test helpers --
+
+    #[tokio::test]
+    async fn forge_batches_are_bounded_ordered_and_do_not_stop_on_errors() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let finished = AtomicUsize::new(0);
+        let results = collect_forge_results((0..25).map(|i| {
+            let active = &active;
+            let peak = &peak;
+            let finished = &finished;
+            async move {
+                let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(count, Ordering::SeqCst);
+                for _ in 0..(25 - i) {
+                    tokio::task::yield_now().await;
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                finished.fetch_add(1, Ordering::SeqCst);
+                if i == 0 { Err(i) } else { Ok(i) }
+            }
+        }))
+        .await;
+        assert_eq!(results[0], Err(0));
+        assert_eq!(results[1..], (1..25).map(Ok).collect::<Vec<_>>());
+        assert_eq!(finished.load(Ordering::SeqCst), 25);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(peak.load(Ordering::SeqCst), FORGE_CONCURRENCY);
+    }
 
     fn test_comment_env() -> minijinja::Environment<'static> {
         build_comment_env(None).unwrap()
