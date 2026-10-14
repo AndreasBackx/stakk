@@ -134,7 +134,7 @@ pub async fn build_change_graph<R: JjRunner>(
 
     let mut stacks = group_segments_into_stacks(&stack_leaves, &adjacency_list, &segments);
 
-    // Pre-fetch file lists for all commits concurrently.
+    // Fetch file lists once per unique commit, including shared ancestors.
     fetch_file_lists(jj, &mut stacks).await?;
     // Also update the segments map so it stays in sync.
     for stack in &stacks {
@@ -319,32 +319,26 @@ async fn traverse_and_discover_segments<R: JjRunner>(
     })
 }
 
-/// Pre-fetch file lists for all commits in all stacks concurrently.
+/// Fetch file lists in batches, deduplicating commits shared between stacks.
 async fn fetch_file_lists<R: JjRunner>(
     jj: &Jj<R>,
     stacks: &mut [BranchStack],
 ) -> Result<(), StakkError> {
-    // Collect all (stack_idx, seg_idx, commit_idx, commit_id) tuples.
-    let mut tasks: Vec<(usize, usize, usize, String)> = Vec::new();
-    for (si, stack) in stacks.iter().enumerate() {
-        for (sgi, segment) in stack.segments.iter().enumerate() {
-            for (ci, commit) in segment.commits.iter().enumerate() {
-                if commit.files.is_empty() {
-                    tasks.push((si, sgi, ci, commit.commit_id.clone()));
-                }
+    let mut commit_ids: Vec<String> = stacks
+        .iter()
+        .flat_map(|stack| &stack.segments)
+        .flat_map(|segment| &segment.commits)
+        .map(|commit| commit.commit_id.clone())
+        .collect();
+    commit_ids.sort_unstable();
+    commit_ids.dedup();
+    let files = jj.get_diff_files(&commit_ids).await?;
+    for stack in stacks {
+        for segment in &mut stack.segments {
+            for commit in &mut segment.commits {
+                commit.files = files[&commit.commit_id].clone();
             }
         }
-    }
-
-    let futures: Vec<_> = tasks
-        .iter()
-        .map(|(_, _, _, commit_id)| jj.get_diff_files(commit_id))
-        .collect();
-
-    let results = futures::future::join_all(futures).await;
-
-    for ((si, sgi, ci, _), result) in tasks.iter().zip(results) {
-        stacks[*si].segments[*sgi].commits[*ci].files = result?;
     }
 
     Ok(())
@@ -459,6 +453,18 @@ mod tests {
 
     // -- Test helpers --
 
+    fn empty_file_lists(args: &[&str]) -> Option<String> {
+        args.last()
+            .filter(|template| template.contains("diff.files()"))
+            .map(|_| {
+                args[2]
+                    .split(" | ")
+                    .map(|id| format!(r#"{{"commit_id":"{id}","files":[]}}"#))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+    }
+
     /// Build a bookmark list NDJSON line.
     fn bookmark_json(name: &str, commit_id: &str, change_id: &str) -> String {
         format!(
@@ -564,8 +570,8 @@ mod tests {
     async fn linear_stack() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     // Return two bookmarks.
@@ -622,8 +628,8 @@ mod tests {
     async fn branching_shared_root() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     let lines = [
@@ -688,8 +694,8 @@ mod tests {
     async fn merge_commit_excluded() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     return Ok(bookmark_json("bm_merge", "c_merge", "ch_merge"));
@@ -733,8 +739,8 @@ mod tests {
     async fn merge_taint_propagation() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     let lines = [
@@ -783,8 +789,8 @@ mod tests {
     async fn taint_from_previous_traversal() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     let lines = [
@@ -838,8 +844,8 @@ mod tests {
     async fn multiple_bookmarks_same_change() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     let lines = [
@@ -887,8 +893,8 @@ mod tests {
     async fn no_bookmarks() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     return Ok(String::new());
@@ -924,8 +930,8 @@ mod tests {
     async fn multi_commit_segment() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     let lines = [
@@ -992,8 +998,8 @@ mod tests {
     async fn already_collected_early_stop() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     let lines = [
@@ -1054,8 +1060,8 @@ mod tests {
     async fn single_bookmark_single_commit() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     return Ok(bookmark_json("bm_x", "c_x", "ch_x"));
@@ -1096,8 +1102,8 @@ mod tests {
     async fn segment_commit_metadata() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     return Ok(bookmark_json("feat", "c1", "ch1"));
@@ -1241,8 +1247,8 @@ mod tests {
     async fn non_user_bookmarks_filtered_from_segment() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     // Only bm_user belongs to the user.
@@ -1290,8 +1296,8 @@ mod tests {
     async fn immutable_flag_and_local_bookmarks_threaded() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     return Ok(bookmark_json("bm_leaf", "c_leaf", "ch_leaf"));
@@ -1345,8 +1351,8 @@ mod tests {
     async fn only_non_user_bookmarks_no_segment_boundary() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     return Ok(bookmark_json("bm_user", "c_user", "ch_user"));
@@ -1402,8 +1408,8 @@ mod tests {
     async fn unbookmarked_head_discovered() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     return Ok(bookmark_json("bm_a", "c_a", "ch_a"));
@@ -1468,8 +1474,8 @@ mod tests {
     async fn unbookmarked_head_at_bookmarked_commit_skipped() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     return Ok(bookmark_json("bm_a", "c_a", "ch_a"));
@@ -1512,8 +1518,8 @@ mod tests {
     async fn multiple_unbookmarked_heads() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     return Ok(bookmark_json("bm_a", "c_a", "ch_a"));
@@ -1596,8 +1602,8 @@ mod tests {
     async fn unbookmarked_head_with_bookmarked_ancestor() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
-                if args[0] == "diff" {
-                    return Ok(String::new());
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
                 }
                 if args[0] == "bookmark" {
                     return Ok(bookmark_json("bm_mid", "c_mid", "ch_mid"));
