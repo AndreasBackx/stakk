@@ -654,6 +654,20 @@ impl BookmarkAssignmentState {
         }
     }
 
+    /// Move up by the visible content height, stopping at the leaf.
+    pub fn page_up(&mut self, height: usize) {
+        for _ in 0..height {
+            self.cursor_up();
+        }
+    }
+
+    /// Move down by the visible content height, without landing on the trunk.
+    pub fn page_down(&mut self, height: usize) {
+        for _ in 0..height {
+            self.cursor_down();
+        }
+    }
+
     /// Enter edit mode if the current row is `UserInput`. Returns `true` if
     /// edit mode was entered.
     pub fn enter_edit_mode(&mut self) -> bool {
@@ -1023,6 +1037,8 @@ pub fn bookmark_help_line(
         return Line::from(vec![
             Span::styled(" \u{2191}\u{2193}/jk", key_style),
             Span::raw(" navigate  "),
+            Span::styled("PgUp/PgDn", key_style),
+            Span::raw(" page  "),
             Span::raw("immutable \u{2014} locked  "),
             Span::styled("Enter", key_style),
             Span::raw(" confirm  "),
@@ -1040,6 +1056,8 @@ pub fn bookmark_help_line(
     let mut spans = vec![
         Span::styled(" \u{2191}\u{2193}/jk", key_style),
         Span::raw(" navigate  "),
+        Span::styled("PgUp/PgDn", key_style),
+        Span::raw(" page  "),
         Span::styled("Space/b", key_style),
         Span::raw(cycle),
     ];
@@ -1181,6 +1199,46 @@ mod tests {
         let state = state_from(&refs, false, None);
 
         assert_eq!(state.cursor, 0);
+    }
+
+    #[test]
+    fn page_navigation_moves_by_content_height_and_clamps() {
+        let nodes: Vec<_> = (0..10)
+            .map(|i| make_node(&format!("ch_{i}"), "work", &[], i == 0, i == 9))
+            .collect();
+        let refs: Vec<_> = nodes.iter().collect();
+        let mut state = state_from(&refs, false, None);
+
+        state.page_down(3);
+        assert_eq!(state.cursor, 6);
+        state.page_up(3);
+        assert_eq!(state.cursor, 9);
+        state.page_down(2);
+        assert_eq!(state.cursor, 7);
+        state.page_down(30);
+        assert_eq!(state.cursor, 1);
+        state.page_down(30);
+        assert_eq!(state.cursor, 1);
+        state.page_up(30);
+        assert_eq!(state.cursor, 9);
+        state.page_up(30);
+        assert_eq!(state.cursor, 9);
+        state.page_down(0);
+        assert_eq!(state.cursor, 9);
+    }
+
+    #[test]
+    fn page_navigation_handles_short_and_empty_paths() {
+        let trunk = make_node("", "trunk", &[], true, false);
+        let leaf = make_node("ch_leaf", "work", &[], false, true);
+        for path in [vec![], vec![&trunk], vec![&trunk, &leaf]] {
+            let mut state = state_from(&path, false, None);
+            let cursor = state.cursor;
+            state.page_up(27);
+            assert_eq!(state.cursor, cursor);
+            state.page_down(27);
+            assert_eq!(state.cursor, cursor);
+        }
     }
 
     #[test]
