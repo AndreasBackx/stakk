@@ -448,7 +448,7 @@ pub struct BookmarkCreation {
 }
 
 /// Phase 2 output: the full submission plan.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SubmissionPlan {
     /// Local bookmarks to create before pushing. Derived from the
     /// selection's `is_new` assignments; empty when every selected bookmark
@@ -745,6 +745,23 @@ pub async fn create_submission_plan<F: Forge>(
 // Phase 2: Display (for --dry-run)
 // ---------------------------------------------------------------------------
 
+/// Recheck the current jj view, rather than assuming every bookmark changed.
+pub async fn refresh_push_requirements<R: JjRunner>(
+    plan: &mut SubmissionPlan,
+    jj: &Jj<R>,
+) -> Result<(), SubmitError> {
+    let states = jj
+        .get_bookmark_push_states(&plan.remote)
+        .await
+        .map_err(|source| SubmitError::BookmarkListFailed { source })?;
+    for bp in &mut plan.bookmark_plans {
+        bp.needs_push = !states
+            .get(&bp.bookmark_name)
+            .is_some_and(crate::jj::types::BookmarkPushState::is_synced);
+    }
+    Ok(())
+}
+
 impl fmt::Display for SubmissionPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let draft_label = if self.pr_mode == PrMode::Draft {
@@ -868,6 +885,9 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
     let pb = indicatif::ProgressBar::new_spinner();
     pb.enable_steady_tick(std::time::Duration::from_millis(120));
     pb.phase(1, "Preparing bookmarks and native stacks...", None);
+    let mut refreshed_plan = plan.clone();
+    refresh_push_requirements(&mut refreshed_plan, jj).await?;
+    let plan = &refreshed_plan;
 
     // Check every pending name against the repo before creating any of them.
     // Selection already rejects taken names, but the repo can change in
@@ -993,6 +1013,18 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             "Publishing branches and updating PR bases...",
             Some(publish_steps),
         );
+
+        // Report no-op refs explicitly instead of showing fake push activity.
+        let synchronized = plan
+            .bookmark_plans
+            .iter()
+            .filter(|bp| !bp.needs_push)
+            .count();
+        if synchronized > 0 {
+            pb.print_line(format!(
+                "  Skipping {synchronized} synchronized bookmark(s)."
+            ));
+        }
 
         // Only brand-new PR stacks take the batch path. Existing PRs may need
         // push/base-update interleaving even when their planned bases match.
@@ -1868,6 +1900,70 @@ mod tests {
 
     // -- Test helpers --
 
+    fn synced_push_state_output() -> String {
+        concat!(
+            "{\"name\":\"feat-a\",\"target\":[\"a\"]}\n",
+            "{\"name\":\"feat-a\",\"remote\":\"origin\",\"target\":[\"a\"],\"tracking_target\":[\"\
+             a\"]}\n",
+            "{\"name\":\"feat-b\",\"target\":[\"b\"]}\n",
+            "{\"name\":\"feat-b\",\"remote\":\"origin\",\"target\":[\"b\"],\"tracking_target\":[\"\
+             b\"]}\n",
+        )
+        .into()
+    }
+
+    #[tokio::test]
+    async fn synchronized_bookmarks_skip_pushes_but_still_retarget_prs() {
+        let mut plan = two_new_bookmarks_plan();
+        plan.bookmark_creations.clear();
+        for (i, bp) in plan.bookmark_plans.iter_mut().enumerate() {
+            bp.existing_pr = Some(make_pr(10 + i as u64, &bp.bookmark_name, &bp.base));
+            bp.needs_create = false;
+        }
+        plan.bookmark_plans[0].needs_base_update = true;
+        let (mut runner, pushes) = MockJjRunner::new();
+        runner.push_state_output = synced_push_state_output();
+        let jj = Jj::new(runner);
+        refresh_push_requirements(&mut plan, &jj).await.unwrap();
+        assert!(plan.bookmark_plans.iter().all(|bp| !bp.needs_push));
+        let forge = MockForge::new();
+        execute_submission_plan(
+            &plan,
+            &jj,
+            &forge,
+            &test_comment_env(),
+            StackPlacement::Ignore,
+            NativeStacks::Ignore,
+        )
+        .await
+        .unwrap();
+        assert!(pushes.lock().unwrap().is_empty());
+        assert_eq!(
+            *forge.updated_bases.lock().unwrap(),
+            vec![(10, "main".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn execution_rechecks_refs_even_when_preview_said_no_push_needed() {
+        let mut plan = two_new_bookmarks_plan();
+        let (runner, pushes) = MockJjRunner::new();
+        for bp in &mut plan.bookmark_plans {
+            bp.needs_push = false;
+        }
+        execute_submission_plan(
+            &plan,
+            &Jj::new(runner),
+            &MockForge::new(),
+            &test_comment_env(),
+            StackPlacement::Ignore,
+            NativeStacks::Ignore,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pushes.lock().unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn local_creation_overlaps_native_preparation_and_waits_on_failure() {
         for fail in [false, true] {
@@ -2558,6 +2654,7 @@ mod tests {
         ops: Option<OpLog>,
         /// Local bookmark names the repo reports for `jj bookmark list`.
         local_bookmarks: Vec<String>,
+        push_state_output: String,
         /// Bookmark whose `jj git push` fails, the way jj refuses a commit it
         /// will not push.
         fail_push: Option<String>,
@@ -2575,6 +2672,7 @@ mod tests {
                     push_calls: Arc::clone(&calls),
                     ops: None,
                     local_bookmarks: Vec::new(),
+                    push_state_output: String::new(),
                     fail_push: None,
                     fail_delete: false,
                     create_gate: None,
@@ -2591,6 +2689,7 @@ mod tests {
                     push_calls: Arc::clone(&calls),
                     ops: Some(ops),
                     local_bookmarks: Vec::new(),
+                    push_state_output: String::new(),
                     fail_push: None,
                     fail_delete: false,
                     create_gate: None,
@@ -2627,6 +2726,9 @@ mod tests {
         async fn run_jj(&self, args: &[&str]) -> Result<String, JjError> {
             let mut output = String::new();
             if args[0] == "bookmark" && args[1] == "list" {
+                if args.contains(&"--all-remotes") {
+                    return Ok(self.push_state_output.clone());
+                }
                 for name in &self.local_bookmarks {
                     output.push('"');
                     output.push_str(name);

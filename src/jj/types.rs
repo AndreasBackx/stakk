@@ -24,29 +24,34 @@ pub struct Signature {
 /// `CommitRef` serialization from `jj` (used in bookmark arrays on log
 /// entries).
 ///
-/// jj also emits a `tracking_target` key on remote refs — an array whose
-/// elements are null when the tracking target is absent (e.g. after the
-/// tracked commit was rewritten). Nothing here declares it, and the struct
-/// has no `#[serde(deny_unknown_fields)]`, so it is silently ignored.
+/// Tracked remote refs also have `tracking_target`; its presence distinguishes
+/// tracked refs from untracked ones, including modify/delete conflicts.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommitRefData {
     pub name: String,
     /// Target commit IDs, with null for an absent side of a bookmark conflict.
-    /// Nothing reads them, but the field has no
-    /// `#[serde(default)]` on purpose: it keeps jj's `CommitRef` shape a hard
+    /// Used to compare local and remote targets before pushing. The field has
+    /// no `#[serde(default)]` on purpose: it keeps jj's `CommitRef` shape a hard
     /// parse contract, so a template change that drops `target` fails loudly
     /// as a `ParseError` — the same rule as `LogEntryRaw::immutable`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "required-by-serde field: its absence must fail the parse, and \
-                      `deserialize_commit_ref_local` pins that it arrives"
-        )
-    )]
     pub target: Vec<Option<String>>,
     #[serde(default)]
     pub remote: Option<String>,
+    pub tracking_target: Option<Vec<Option<String>>>,
+}
+
+/// Local and recorded remote targets used by jj to decide what needs pushing.
+#[derive(Debug, Default, Clone)]
+pub struct BookmarkPushState {
+    pub local_target: Option<String>,
+    pub remote_target: Option<String>,
+    pub tracked: bool,
+}
+
+impl BookmarkPushState {
+    pub fn is_synced(&self) -> bool {
+        self.tracked && self.local_target.is_some() && self.local_target == self.remote_target
+    }
 }
 
 /// Raw log entry: commit + bookmark refs from the log template.
