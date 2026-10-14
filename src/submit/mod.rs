@@ -1031,20 +1031,6 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                     })?;
             }
 
-            if bp.needs_title_sync
-                && let Some(pr) = &bp.existing_pr
-            {
-                pb.set_message(format!("Syncing PR #{} title...", pr.number));
-                forge
-                    .update_pr_title(pr.number, &bp.title)
-                    .await
-                    .map_err(|source| SubmitError::TitleSyncFailed {
-                        pr_number: pr.number,
-                        bookmark: bp.bookmark_name.clone(),
-                        source,
-                    })?;
-            }
-
             // Body syncs happen in one pass after the placement resolves, not
             // here: the interleaving rule (#35) covers pushes and base updates
             // only, and a body-resolved placement folds the sync into its own
@@ -1080,6 +1066,27 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                 pr_url: pr.html_url.clone(),
                 pr_number: pr.number,
             });
+        }
+
+        let title_futures = plan.bookmark_plans.iter().filter_map(|bp| {
+            if !bp.needs_title_sync {
+                return None;
+            }
+            let pr = bp.existing_pr.as_ref()?;
+            Some(async move {
+                forge
+                    .update_pr_title(pr.number, &bp.title)
+                    .await
+                    .map_err(|source| SubmitError::TitleSyncFailed {
+                        pr_number: pr.number,
+                        bookmark: bp.bookmark_name.clone(),
+                        source,
+                    })
+            })
+        });
+        pb.set_message("Syncing PR titles...");
+        for result in collect_forge_results(title_futures).await {
+            result?;
         }
         Ok(())
     }
@@ -1732,9 +1739,60 @@ mod tests {
         Push(String),
         BaseUpdate(u64),
         CreatePr(String),
+        TitleUpdate(u64),
     }
 
     // -- Test helpers --
+
+    #[tokio::test]
+    async fn titles_sync_concurrently_after_all_pushes_and_drain_on_failure() {
+        for fail in [false, true] {
+            let ops: OpLog = Arc::new(Mutex::new(Vec::new()));
+            let mut plan = two_new_bookmarks_plan();
+            for (i, bp) in plan.bookmark_plans.iter_mut().enumerate() {
+                bp.existing_pr = Some(make_pr(10 + i as u64, &bp.bookmark_name, &bp.base));
+                bp.needs_create = false;
+                bp.needs_title_sync = true;
+            }
+            let (runner, _) = MockJjRunner::new_with_ops(Arc::clone(&ops));
+            let mut forge = MockForge::new().with_ops(Arc::clone(&ops));
+            forge.title_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+            forge.title_error = fail.then_some(10);
+            let result = execute_submission_plan(
+                &plan,
+                &Jj::new(runner),
+                &forge,
+                &test_comment_env(),
+                StackPlacement::Ignore,
+                NativeStacks::Ignore,
+            )
+            .await;
+            if fail {
+                assert!(matches!(
+                    result,
+                    Err(SubmitError::TitleSyncFailed { pr_number: 10, .. })
+                ));
+                assert_eq!(
+                    *forge.updated_titles.lock().unwrap(),
+                    vec![(11, "feat-b title".into())]
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(forge.updated_titles.lock().unwrap().len(), 2);
+            }
+            let ops = ops.lock().unwrap();
+            assert_eq!(
+                ops[..4],
+                [
+                    Op::CreateBookmark("feat-a".into()),
+                    Op::CreateBookmark("feat-b".into()),
+                    Op::Push("feat-a".into()),
+                    Op::Push("feat-b".into())
+                ]
+            );
+            assert!(ops[4..].iter().all(|op| matches!(op, Op::TitleUpdate(_))));
+        }
+    }
 
     #[tokio::test]
     async fn distinct_native_stacks_dissolve_concurrently_before_recreation() {
@@ -1884,6 +1942,8 @@ mod tests {
         updated_comments: Mutex<Vec<(u64, String)>>,
         updated_bases: Mutex<Vec<(u64, String)>>,
         updated_titles: Mutex<Vec<(u64, String)>>,
+        title_barrier: Option<Arc<tokio::sync::Barrier>>,
+        title_error: Option<u64>,
         updated_bodies: Mutex<Vec<(u64, String)>>,
         deleted_comments: Mutex<Vec<u64>>,
         existing_comments: HashMap<u64, Vec<Comment>>,
@@ -1923,6 +1983,8 @@ mod tests {
                 updated_comments: Mutex::new(Vec::new()),
                 updated_bases: Mutex::new(Vec::new()),
                 updated_titles: Mutex::new(Vec::new()),
+                title_barrier: None,
+                title_error: None,
                 updated_bodies: Mutex::new(Vec::new()),
                 deleted_comments: Mutex::new(Vec::new()),
                 existing_comments: HashMap::new(),
@@ -2069,16 +2131,24 @@ mod tests {
             async move { result }
         }
 
-        fn update_pr_title(
-            &self,
-            pr_number: u64,
-            title: &str,
-        ) -> impl std::future::Future<Output = Result<(), ForgeError>> + Send {
+        async fn update_pr_title(&self, pr_number: u64, title: &str) -> Result<(), ForgeError> {
+            if let Some(barrier) = &self.title_barrier {
+                barrier.wait().await;
+            }
+            if self.title_error == Some(pr_number) {
+                return Err(ForgeError::Api {
+                    message: "title sync failed".into(),
+                    source: "title sync failed".into(),
+                });
+            }
+            if let Some(ops) = &self.ops {
+                ops.lock().unwrap().push(Op::TitleUpdate(pr_number));
+            }
             self.updated_titles
                 .lock()
                 .unwrap()
                 .push((pr_number, title.to_string()));
-            async { Ok(()) }
+            Ok(())
         }
 
         fn list_comments(
