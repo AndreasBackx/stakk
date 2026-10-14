@@ -31,16 +31,18 @@ pub enum JjError {
     CommandFailed { command: String, stderr: String },
 
     /// Failed to parse `jj` output.
-    #[error("failed to parse jj output ({context}): {source}")]
+    #[error("failed to parse jj output ({context}): {source}\ncommand: {command}")]
     #[diagnostic(
         code(stakk::jj::parse_error),
         help(
-            "jj's output may have changed shape — this can indicate a jj/stakk version \
-             incompatibility; check `jj --version`"
+            "run the command shown above in the same repository to inspect jj's output; include \
+             it and `jj --version` when reporting this error (review the output for private data \
+             first)"
         )
     )]
     ParseError {
         context: String,
+        command: String,
         source: serde_json::Error,
     },
 
@@ -87,6 +89,21 @@ impl<R: JjRunner> Jj<R> {
         Self { runner }
     }
 
+    /// Keep the invocation attached to errors from parsing its output.
+    async fn run_parsed<T>(
+        &self,
+        args: &[&str],
+        parse: fn(&str) -> Result<T, JjError>,
+    ) -> Result<T, JjError> {
+        let output = self.runner.run_jj(args).await?;
+        parse(&output).map_err(|mut error| {
+            if let JjError::ParseError { command, .. } = &mut error {
+                *command = runner::render_command(args);
+            }
+            error
+        })
+    }
+
     /// Query and parse `jj --version`.
     ///
     /// Returns `Ok(None)` when jj ran but produced output we couldn't parse
@@ -99,12 +116,11 @@ impl<R: JjRunner> Jj<R> {
 
     /// List bookmarks matching the given revset.
     pub async fn get_my_bookmarks(&self, revset: &str) -> Result<Vec<Bookmark>, JjError> {
-        let output = self
-            .runner
-            .run_jj(&["bookmark", "list", "-r", revset, "-T", BOOKMARK_TEMPLATE])
-            .await?;
-
-        parse_bookmarks(&output)
+        self.run_parsed(
+            &["bookmark", "list", "-r", revset, "-T", BOOKMARK_TEMPLATE],
+            parse_bookmarks,
+        )
+        .await
     }
 
     /// Every local bookmark name in the repo — the set of names
@@ -116,12 +132,11 @@ impl<R: JjRunner> Jj<R> {
     /// tracked on a remote. All of those collide on creation, and none of
     /// them are necessarily visible in the change graph.
     pub async fn get_local_bookmark_names(&self) -> Result<HashSet<String>, JjError> {
-        let output = self
-            .runner
-            .run_jj(&["bookmark", "list", "-T", BOOKMARK_NAME_TEMPLATE])
-            .await?;
-
-        parse_bookmark_names(&output)
+        self.run_parsed(
+            &["bookmark", "list", "-T", BOOKMARK_NAME_TEMPLATE],
+            parse_bookmark_names,
+        )
+        .await
     }
 
     /// Get log entries for a revision range, paginated.
@@ -136,9 +151,8 @@ impl<R: JjRunner> Jj<R> {
             None => format!("{trunk}..{to}"),
         };
 
-        let output = self
-            .runner
-            .run_jj(&[
+        self.run_parsed(
+            &[
                 "log",
                 "-r",
                 &revset,
@@ -147,10 +161,10 @@ impl<R: JjRunner> Jj<R> {
                 "100",
                 "-T",
                 LOG_TEMPLATE,
-            ])
-            .await?;
-
-        parse_log_entries(&output)
+            ],
+            parse_log_entries,
+        )
+        .await
     }
 
     /// List git remotes.
@@ -161,21 +175,21 @@ impl<R: JjRunner> Jj<R> {
 
     /// Detect the default branch name from `trunk()`.
     pub async fn get_default_branch(&self) -> Result<String, JjError> {
-        let output = self
-            .runner
-            .run_jj(&[
-                "log",
-                "-r",
-                "trunk()",
-                "--no-graph",
-                "--limit",
-                "1",
-                "-T",
-                LOG_TEMPLATE,
-            ])
+        let entries = self
+            .run_parsed(
+                &[
+                    "log",
+                    "-r",
+                    "trunk()",
+                    "--no-graph",
+                    "--limit",
+                    "1",
+                    "-T",
+                    LOG_TEMPLATE,
+                ],
+                parse_log_entries,
+            )
             .await?;
-
-        let entries = parse_log_entries(&output)?;
         let entry = entries
             .first()
             .ok_or_else(|| JjError::NoDefaultBranch { candidates: vec![] })?;
@@ -236,9 +250,8 @@ impl<R: JjRunner> Jj<R> {
     /// These are the tips of branches that may not have bookmarks yet.
     /// Used to discover unbookmarked changes beyond the last bookmark.
     pub async fn get_heads(&self, revset: &str) -> Result<Vec<LogEntry>, JjError> {
-        let output = self
-            .runner
-            .run_jj(&[
+        self.run_parsed(
+            &[
                 "log",
                 "-r",
                 revset,
@@ -247,9 +260,10 @@ impl<R: JjRunner> Jj<R> {
                 "100",
                 "-T",
                 LOG_TEMPLATE,
-            ])
-            .await?;
-        parse_log_entries(&output)
+            ],
+            parse_log_entries,
+        )
+        .await
     }
 
     /// Commit ids of every commit in `revset`, in `jj log` order.
@@ -260,11 +274,11 @@ impl<R: JjRunner> Jj<R> {
     /// carrying jj's message; a valid revset that selects nothing is
     /// `Ok(vec![])`.
     pub async fn resolve_revset(&self, revset: &str) -> Result<Vec<String>, JjError> {
-        let output = self
-            .runner
-            .run_jj(&["log", "-r", revset, "--no-graph", "-T", COMMIT_ID_TEMPLATE])
-            .await?;
-        parse_commit_ids(&output)
+        self.run_parsed(
+            &["log", "-r", revset, "--no-graph", "-T", COMMIT_ID_TEMPLATE],
+            parse_commit_ids,
+        )
+        .await
     }
 
     /// Get the list of files changed by a specific commit.
@@ -294,6 +308,7 @@ fn parse_bookmarks(output: &str) -> Result<Vec<Bookmark>, JjError> {
         let raw: BookmarkEntryRaw =
             serde_json::from_str(line).map_err(|e| JjError::ParseError {
                 context: "bookmark list".to_string(),
+                command: String::new(),
                 source: e,
             })?;
         // When a bookmark is unsynced, jj emits separate entries for the local
@@ -327,6 +342,7 @@ fn parse_bookmark_names(output: &str) -> Result<HashSet<String>, JjError> {
         }
         let name: String = serde_json::from_str(line).map_err(|e| JjError::ParseError {
             context: "bookmark name list".to_string(),
+            command: String::new(),
             source: e,
         })?;
         names.insert(name);
@@ -344,6 +360,7 @@ fn parse_commit_ids(output: &str) -> Result<Vec<String>, JjError> {
         }
         let id: String = serde_json::from_str(line).map_err(|e| JjError::ParseError {
             context: "commit id list".to_string(),
+            command: String::new(),
             source: e,
         })?;
         ids.push(id);
@@ -360,6 +377,7 @@ fn parse_log_entries(output: &str) -> Result<Vec<LogEntry>, JjError> {
         }
         let raw: LogEntryRaw = serde_json::from_str(line).map_err(|e| JjError::ParseError {
             context: "log entry".to_string(),
+            command: String::new(),
             source: e,
         })?;
         entries.push(LogEntry {
@@ -522,6 +540,17 @@ mod tests {
     // -- parse_log_entries tests --
 
     #[test]
+    fn parse_log_entries_conflicted_bookmark_with_absent_target() {
+        // jj 0.46 emits null for the absent side of a modify/delete conflict.
+        let input = r#"{"commit":{"commit_id":"abc","parents":[],"change_id":"xyz","description":"desc\n","author":{"name":"A","email":"a@b.c","timestamp":"T"},"committer":{"name":"A","email":"a@b.c","timestamp":"T"}},"local_bookmarks":[{"name":"conflict","target":["abc","def",null]}],"remote_bookmarks":[{"name":"conflict","remote":"origin","target":[null,"abc"],"tracking_target":[null]}],"immutable":false,"short_change_id":"xyz"}"#;
+        let entries = parse_log_entries(input).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].commit_id, "abc");
+        assert_eq!(entries[0].local_bookmark_names, vec!["conflict"]);
+        assert_eq!(entries[0].remote_bookmark_names, vec!["conflict@origin"]);
+    }
+
+    #[test]
     fn parse_log_entries_single() {
         let input = r#"{"commit":{"commit_id":"abc","parents":["def"],"change_id":"xyz","description":"desc\n","author":{"name":"A","email":"a@b.c","timestamp":"T"},"committer":{"name":"A","email":"a@b.c","timestamp":"T"}},"local_bookmarks":[{"name":"feat","target":["abc"]}],"remote_bookmarks":[{"name":"feat","remote":"origin","target":["abc"],"tracking_target":["abc"]}],"immutable":false,"short_change_id":"xyz"}"#;
         let entries = parse_log_entries(input).unwrap();
@@ -598,6 +627,26 @@ mod tests {
     }
 
     // -- Integration tests with mock runner --
+
+    #[tokio::test]
+    async fn parse_error_includes_the_command_that_produced_the_output() {
+        let jj = Jj::new(MockJjRunner {
+            handler: |_: &[&str]| Ok("not-json\n".to_string()),
+        });
+        let error = jj.get_heads("trunk()..@").await.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("log entry"));
+        assert!(message.contains(&runner::render_command(&[
+            "log",
+            "-r",
+            "trunk()..@",
+            "--no-graph",
+            "--limit",
+            "100",
+            "-T",
+            LOG_TEMPLATE,
+        ])));
+    }
 
     struct MockJjRunner<F: Fn(&[&str]) -> Result<String, JjError> + Send + Sync> {
         handler: F,
