@@ -42,6 +42,11 @@ but all required dissolutions finish before retargeting PRs or creating a replac
 Rollback deletes bookmarks known to be unpushed in one jj command,
 falling back to individual deletion attempts if that command fails.
 
+Stacks whose PRs are all new publish their bookmarks in one `jj git push` before PR creation.
+Stacks containing existing PRs keep trunk-to-tip push/base-update ordering to avoid transient empty diffs.
+If a batch push fails, its local bookmarks are retained because some remote branches may already have changed;
+the diagnostic code is `stakk::submit::batch_push_failed`.
+
 ## Debugging jj parse errors
 
 `stakk::jj::parse_error` includes the jj command that produced the unparseable output,

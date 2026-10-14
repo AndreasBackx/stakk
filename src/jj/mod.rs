@@ -254,9 +254,19 @@ impl<R: JjRunner> Jj<R> {
 
     /// Push a bookmark to a remote.
     pub async fn push_bookmark(&self, bookmark: &str, remote: &str) -> Result<(), JjError> {
-        self.runner
-            .run_jj(&["git", "push", "--remote", remote, "--bookmark", bookmark])
-            .await?;
+        self.push_bookmarks(&[bookmark], remote).await
+    }
+
+    /// Publish multiple bookmarks using one connection and jj operation.
+    pub async fn push_bookmarks(&self, bookmarks: &[&str], remote: &str) -> Result<(), JjError> {
+        if bookmarks.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["git", "push", "--remote", remote];
+        for bookmark in bookmarks {
+            args.extend(["--bookmark", bookmark]);
+        }
+        self.runner.run_jj(&args).await?;
         Ok(())
     }
 
@@ -702,6 +712,39 @@ mod tests {
     }
 
     // -- Integration tests with mock runner --
+
+    #[tokio::test]
+    async fn push_bookmarks_uses_one_command_with_explicit_names() {
+        let jj = Jj::new(MockJjRunner {
+            handler: |args: &[&str]| {
+                assert_eq!(
+                    args,
+                    [
+                        "git",
+                        "push",
+                        "--remote",
+                        "origin",
+                        "--bookmark",
+                        "feat-a",
+                        "--bookmark",
+                        "feat-b"
+                    ]
+                );
+                Ok(String::new())
+            },
+        });
+        jj.push_bookmarks(&["feat-a", "feat-b"], "origin")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_bookmarks_empty_batch_does_not_run_jj() {
+        let jj = Jj::new(MockJjRunner {
+            handler: |_: &[&str]| panic!("empty batch must not run jj"),
+        });
+        jj.push_bookmarks(&[], "origin").await.unwrap();
+    }
 
     #[tokio::test]
     async fn delete_bookmarks_uses_one_command_and_separates_names_from_options() {
