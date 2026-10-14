@@ -508,6 +508,58 @@ mod tests {
     // -- Tests --
 
     #[tokio::test]
+    async fn independent_branches_share_one_ancestry_query() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        struct Runner(AtomicUsize);
+        impl JjRunner for &Runner {
+            async fn run_jj(&self, args: &[&str]) -> Result<String, JjError> {
+                if args[0] == "bookmark" {
+                    assert!(!args.contains(&"--ignore-working-copy"));
+                    return Ok([
+                        bookmark_json("a", "c_a", "ch_a"),
+                        bookmark_json("b", "c_b", "ch_b"),
+                    ]
+                    .join("\n"));
+                }
+                if let Some(files) = empty_file_lists(args) {
+                    return Ok(files);
+                }
+                assert!(args.contains(&"--ignore-working-copy"));
+                if is_heads_query(args) {
+                    return Ok(String::new());
+                }
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut rows = Vec::new();
+                for name in ["a", "b"] {
+                    let id = format!("c_{name}");
+                    if args[2].contains(&id) {
+                        rows.push(log_entry_json(
+                            &id,
+                            &format!("ch_{name}"),
+                            &["trunk"],
+                            &[name],
+                        ));
+                    }
+                }
+                Ok(rows.join("\n"))
+            }
+        }
+        let runner = Runner(AtomicUsize::new(0));
+        let graph = build_change_graph(
+            &Jj::new(&runner),
+            "mine() ~ immutable()",
+            "heads(mine() ~ immutable())",
+        )
+        .await
+        .unwrap();
+        assert_eq!(graph.stacks.len(), 2);
+        assert!(graph.adjacency_list.is_empty());
+        assert_eq!(runner.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn shared_commit_file_lists_are_batched() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
