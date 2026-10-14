@@ -1537,8 +1537,10 @@ async fn reconcile_native_stack<F: Forge>(
             // the new stack lose native stacking silently on GitHub's side,
             // so they are named in a warning.
             let evicted = evicted_pr_numbers(&stacks, desired);
-            for stack in &stacks {
-                forge.unstack(stack.number).await.map_err(wrap_stack_err)?;
+            for result in
+                collect_forge_results(stacks.iter().map(|s| forge.unstack(s.number))).await
+            {
+                result.map_err(wrap_stack_err)?;
             }
             let created = forge.create_stack(desired).await.map_err(wrap_stack_err)?;
             pb.print_line(format!(
@@ -1605,8 +1607,9 @@ async fn dissolve_stacks_holding<F: Forge>(
     // that are not restacked lose native stacking — name them, like the
     // reconcile's rebuild path does.
     let evicted = evicted_pr_numbers(&stacks, restacked);
-    for stack in &stacks {
-        match forge.unstack(stack.number).await {
+    let results = collect_forge_results(stacks.iter().map(|s| forge.unstack(s.number))).await;
+    for (stack, result) in stacks.iter().zip(results) {
+        match result {
             Ok(()) => {
                 pb.print_line(describe(stack.number));
             }
@@ -1724,6 +1727,54 @@ mod tests {
     }
 
     // -- Test helpers --
+
+    #[tokio::test]
+    async fn distinct_native_stacks_dissolve_concurrently_before_recreation() {
+        let mut forge = MockForge::new()
+            .with_existing_stack(1, &[10, 11])
+            .with_existing_stack(2, &[12, 13]);
+        forge.unstack_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        let pb = indicatif::ProgressBar::hidden();
+        reconcile_native_stack(&forge, &[10, 11, 12, 13], &pb)
+            .await
+            .unwrap();
+        let mut dissolved = forge.unstacked.lock().unwrap().clone();
+        dissolved.sort_unstable();
+        assert_eq!(dissolved, vec![1, 2]);
+        assert_eq!(
+            *forge.created_stacks.lock().unwrap(),
+            vec![vec![10, 11, 12, 13]]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_dissolution_drains_other_stacks_and_prevents_recreation() {
+        let mut forge = MockForge::new()
+            .with_existing_stack(1, &[10])
+            .with_existing_stack(2, &[11]);
+        forge.unstack_error = Some(1);
+        let pb = indicatif::ProgressBar::hidden();
+        assert!(
+            reconcile_native_stack(&forge, &[10, 11], &pb)
+                .await
+                .is_err()
+        );
+        assert_eq!(*forge.unstacked.lock().unwrap(), vec![2]);
+        assert!(forge.created_stacks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn preflight_dissolution_is_concurrent_and_deduplicated() {
+        let mut forge = MockForge::new()
+            .with_existing_stack(1, &[10, 11])
+            .with_existing_stack(2, &[12, 13]);
+        forge.unstack_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        let pb = indicatif::ProgressBar::hidden();
+        dissolve_stacks_holding(&forge, &[10, 11, 12, 13], &[], &pb, |n| n.to_string()).await;
+        let mut dissolved = forge.unstacked.lock().unwrap().clone();
+        dissolved.sort_unstable();
+        assert_eq!(dissolved, vec![1, 2]);
+    }
 
     #[tokio::test]
     async fn forge_batches_are_bounded_ordered_and_do_not_stop_on_errors() {
@@ -1850,6 +1901,8 @@ mod tests {
         created_stacks: Mutex<Vec<Vec<u64>>>,
         added_to_stacks: Mutex<Vec<(u64, Vec<u64>)>>,
         unstacked: Mutex<Vec<u64>>,
+        unstack_barrier: Option<Arc<tokio::sync::Barrier>>,
+        unstack_error: Option<u64>,
         next_stack_number: Mutex<u64>,
     }
 
@@ -1877,6 +1930,8 @@ mod tests {
                 created_stacks: Mutex::new(Vec::new()),
                 added_to_stacks: Mutex::new(Vec::new()),
                 unstacked: Mutex::new(Vec::new()),
+                unstack_barrier: None,
+                unstack_error: None,
                 next_stack_number: Mutex::new(500),
             }
         }
@@ -2152,17 +2207,21 @@ mod tests {
             async move { result }
         }
 
-        fn unstack(
-            &self,
-            stack_number: u64,
-        ) -> impl std::future::Future<Output = Result<(), ForgeError>> + Send {
-            let result = if let Some(e) = self.stack_failure() {
-                Err(e)
-            } else {
-                self.unstacked.lock().unwrap().push(stack_number);
-                Ok(())
-            };
-            async move { result }
+        async fn unstack(&self, stack_number: u64) -> Result<(), ForgeError> {
+            if let Some(barrier) = &self.unstack_barrier {
+                barrier.wait().await;
+            }
+            if let Some(e) = self.stack_failure() {
+                return Err(e);
+            }
+            if self.unstack_error == Some(stack_number) {
+                return Err(ForgeError::Api {
+                    message: "unstack failed".into(),
+                    source: "unstack failed".into(),
+                });
+            }
+            self.unstacked.lock().unwrap().push(stack_number);
+            Ok(())
         }
     }
 
