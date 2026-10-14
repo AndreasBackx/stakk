@@ -26,6 +26,7 @@ use self::transport::ReqwestTransport;
 use self::transport::Transport;
 use self::types::CommentDto;
 use self::types::ErrorBody;
+use self::types::PrBranchDto;
 use self::types::PullRequestDto;
 use super::Comment;
 use super::CreatePrParams;
@@ -181,6 +182,29 @@ impl<T: Transport> ForgejoForge<T> {
 }
 
 impl<T: Transport> Forge for ForgejoForge<T> {
+    async fn get_open_pr_branches(&self) -> Result<Vec<super::PrBranchState>, ForgeError> {
+        let mut result = Vec::new();
+        let mut page = 1;
+        loop {
+            let route =
+                self.repo_route(&format!("/pulls?state=open&page={page}&limit={PAGE_LIMIT}"));
+            let pulls: Vec<PrBranchDto> = self.send_json(Method::GET, &route, None).await?;
+            let count = pulls.len();
+            result.extend(pulls.into_iter().map(|pr| super::PrBranchState {
+                number: pr.number,
+                head_in_repo: pr.head.repo_id == pr.base.repo_id,
+                head: pr.head.ref_name,
+                head_commit: pr.head.sha,
+                base: pr.base.ref_name,
+                base_commit: pr.base.sha,
+            }));
+            if count < PAGE_LIMIT {
+                return Ok(result);
+            }
+            page += 1;
+        }
+    }
+
     async fn find_pr_for_branch(&self, head: &str) -> Result<Option<PullRequest>, ForgeError> {
         // The list route has no head filter, and the `/pulls/{base}/{head}`
         // lookup needs the base, which the caller does not have — so the
@@ -597,6 +621,45 @@ mod tests {
                 body: None,
             }],
         );
+    }
+
+    #[tokio::test]
+    async fn open_pr_branch_snapshot_is_paginated_and_preserves_commit_targets() {
+        let first = page_of_pulls(PAGE_LIMIT, 1, "head");
+        let last = page_of_pulls(1, 51, "head");
+        let forge = forge(vec![response(200, &first), response(200, &last)]);
+        let prs = forge.get_open_pr_branches().await.unwrap();
+        assert_eq!(prs.len(), PAGE_LIMIT + 1);
+        assert_eq!(prs[0].head, "head-1");
+        assert_eq!(prs[50].head, "head-51");
+        assert_eq!(prs[0].head_commit.len(), 40);
+        assert_eq!(prs[0].base_commit.len(), 40);
+        assert!(prs.iter().all(|pr| pr.head_in_repo));
+        assert_requests(
+            &forge,
+            &[
+                Expected {
+                    method: Method::GET,
+                    route: "/repos/stakk/probe/pulls?state=open&page=1&limit=50",
+                    body: None,
+                },
+                Expected {
+                    method: Method::GET,
+                    route: "/repos/stakk/probe/pulls?state=open&page=2&limit=50",
+                    body: None,
+                },
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_snapshots_distinguish_fork_heads_from_repository_branches() {
+        let mut pulls: serde_json::Value = serde_json::from_str(PULLS_LIST_OPEN).unwrap();
+        pulls[0]["head"]["repo_id"] = 999.into();
+        let forge = forge(vec![response(200, &pulls.to_string())]);
+        let prs = forge.get_open_pr_branches().await.unwrap();
+        assert!(!prs[0].head_in_repo);
+        assert!(prs[1].head_in_repo);
     }
 
     /// A first page shorter than the limit is the whole listing: one request

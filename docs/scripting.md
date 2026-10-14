@@ -56,7 +56,17 @@ Planning and execution each read local and recorded remote targets in one jj que
 Normal tracked bookmarks with equal targets are skipped, using the same recorded view as jj's no-op push decision;
 this is not a fetch or a promise that nobody changed the remote independently.
 Missing, untracked, or conflicted targets still go through push validation.
-Stacks containing existing PRs keep trunk-to-tip push/base-update ordering to avoid transient empty diffs.
+PR base changes retain trunk-to-tip push/base-update barriers.
+Between barriers, existing branches can publish in dependency-safe groups: stakk reads all open PR branch targets,
+including PRs outside the submission, and checks old/new head and base combinations against their merge-base diffs.
+Branches publish together only when their intermediate diffs remain non-empty;
+otherwise dependency ordering splits them into separate groups.
+Before crossing a dependency, the forge must confirm the preceding group's PR head/base targets;
+`stakk::submit::publication_unconfirmed` stops publication if the forge is lagging or state changed concurrently.
+Already-published bookmarks are retained, so waiting and re-running is safe.
+Missing or stale targets, ambiguous merge bases, failed safety lookups, and dependency cycles retain ordered pushes.
+Safety checks use recorded commit targets;
+concurrent external branch/PR changes still require re-running the submission.
 If a batch push fails, its local bookmarks are retained because some remote branches may already have changed;
 the diagnostic code is `stakk::submit::batch_push_failed`.
 Missing PR creation and title updates run concurrently after branch publication and PR base updates,
