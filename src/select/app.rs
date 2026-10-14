@@ -228,6 +228,7 @@ fn run_event_loop(
     let mut pending: Vec<PendingCommand> = Vec::new();
     let mut spinner_tick: usize = 0;
     let mut error_message: Option<String> = None;
+    let mut bookmark_scroll_offset = 0;
 
     loop {
         // Check for completed background commands before drawing.
@@ -286,6 +287,7 @@ fn run_event_loop(
                             chunks[2],
                             chunks[3],
                             bm_state,
+                            &mut bookmark_scroll_offset,
                             spinner_tick,
                             bookmark_command,
                             error_message.as_deref(),
@@ -340,6 +342,7 @@ fn run_event_loop(
                             );
                             replace_viewport(terminal, viewport_height_for(state.rows.len())?)?;
                             *bookmark_state = Some(state);
+                            bookmark_scroll_offset = 0;
                             *screen = Screen::BookmarkAssignment;
                         }
                     }
@@ -807,6 +810,7 @@ fn render_bookmark_screen(
     content_area: Rect,
     help_area: Rect,
     state: &BookmarkAssignmentState,
+    scroll_offset: &mut usize,
     spinner_tick: usize,
     bookmark_command: Option<&str>,
     error_message: Option<&str>,
@@ -835,7 +839,18 @@ fn render_bookmark_screen(
 
     let editing = state.is_editing();
     let editing_row = if editing { Some(state.cursor) } else { None };
-    let widget = BookmarkWidget::new(state, spinner_tick, bookmark_command, editing_row);
+    // Rows display leaf-first, the reverse of their stored order. Scroll only
+    // when the cursor leaves the visible range, and clamp after a resize.
+    let height = usize::from(content_area.height);
+    let selected = state.rows.len().saturating_sub(state.cursor + 1);
+    if selected < *scroll_offset {
+        *scroll_offset = selected;
+    } else if selected >= scroll_offset.saturating_add(height) {
+        *scroll_offset = selected.saturating_sub(height.saturating_sub(1));
+    }
+    *scroll_offset = (*scroll_offset).min(state.rows.len().saturating_sub(height));
+    let widget = BookmarkWidget::new(state, spinner_tick, bookmark_command, editing_row)
+        .with_scroll_offset(*scroll_offset);
     widget.render(content_area, frame.buffer_mut());
 
     frame.render_widget(

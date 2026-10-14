@@ -799,6 +799,7 @@ pub struct BookmarkWidget<'a> {
     bookmark_command: Option<&'a str>,
     /// Which row (if any) is currently being edited (user typing).
     editing_row: Option<usize>,
+    scroll_offset: usize,
 }
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -818,7 +819,13 @@ impl<'a> BookmarkWidget<'a> {
             spinner_tick,
             bookmark_command,
             editing_row,
+            scroll_offset: 0,
         }
+    }
+
+    pub fn with_scroll_offset(mut self, scroll_offset: usize) -> Self {
+        self.scroll_offset = scroll_offset;
+        self
     }
 
     fn build_lines(&self) -> Vec<Line<'a>> {
@@ -978,7 +985,12 @@ impl Widget for BookmarkWidget<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let lines = self.build_lines();
 
-        for (i, line) in lines.iter().take(area.height as usize).enumerate() {
+        for (i, line) in lines
+            .iter()
+            .skip(self.scroll_offset)
+            .take(usize::from(area.height))
+            .enumerate()
+        {
             let y = area.y + u16::try_from(i).expect("line index fits in u16");
             buf.set_line(area.x, y, line, area.width);
         }
