@@ -31,9 +31,10 @@ pub struct CommitRefData {
     pub name: String,
     /// Target commit IDs, with null for an absent side of a bookmark conflict.
     /// Used to compare local and remote targets before pushing. The field has
-    /// no `#[serde(default)]` on purpose: it keeps jj's `CommitRef` shape a hard
-    /// parse contract, so a template change that drops `target` fails loudly
-    /// as a `ParseError` — the same rule as `LogEntryRaw::immutable`.
+    /// no `#[serde(default)]` on purpose: it keeps jj's `CommitRef` shape a
+    /// hard parse contract, so a template change that drops `target` fails
+    /// loudly as a `ParseError` — the same rule as
+    /// `LogEntryRaw::immutable`.
     pub target: Vec<Option<String>>,
     #[serde(default)]
     pub remote: Option<String>,
