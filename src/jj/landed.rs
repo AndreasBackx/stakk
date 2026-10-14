@@ -1,4 +1,5 @@
 //! Conservative reconciliation of a local prefix already present in trunk.
+use futures::StreamExt;
 use miette::Diagnostic;
 use thiserror::Error;
 
@@ -37,7 +38,7 @@ pub struct LandedPlan {
     pub trunk: String,
     pub remaining_root: Option<String>,
     pub bookmark_removals: Vec<String>,
-    operation: String,
+    pub(crate) operation: String,
 }
 
 impl<R: JjRunner> Jj<R> {
@@ -96,6 +97,7 @@ impl<R: JjRunner> Jj<R> {
         };
         let mut local = Vec::new();
         let mut change_ids = Vec::new();
+        let mut comparisons = Vec::new();
         let landed_copies = self.landed_log(&format!("::{trunk} & divergent()")).await?;
         for commit in path {
             // Change IDs, unlike commit IDs, survive GitHub's rebase merges.
@@ -123,25 +125,20 @@ impl<R: JjRunner> Jj<R> {
                     commit.short_change_id
                 )));
             }
-            let diff = self
-                .runner
-                .run_jj(&[
-                    "interdiff",
-                    "--from",
-                    &commit.commit_id,
-                    "--to",
-                    &landed.commit_id,
-                    "--summary",
-                ])
-                .await?;
-            if !diff.trim().is_empty() {
+            comparisons.push((commit.commit_id.as_str(), landed.commit_id.as_str()));
+            local.push(commit.commit_id.clone());
+            change_ids.push(commit.change_id.clone());
+        }
+        for (commit, result) in path
+            .iter()
+            .zip(self.identical_patches(&operation, &comparisons).await)
+        {
+            if !result? {
                 return Err(LandedError::Unsafe(format!(
                     "change {} has a different patch",
                     commit.short_change_id
                 )));
             }
-            local.push(commit.commit_id.clone());
-            change_ids.push(commit.change_id.clone());
         }
         let Some(root) = local.first() else {
             return Ok(None);
@@ -242,13 +239,50 @@ impl<R: JjRunner> Jj<R> {
         Ok(())
     }
 
-    pub(crate) async fn identical_patch(&self, from: &str, to: &str) -> Result<bool, JjError> {
-        Ok(self
-            .runner
-            .run_jj(&["interdiff", "--from", from, "--to", to, "--summary"])
-            .await?
-            .trim()
-            .is_empty())
+    /// Queue every comparison, bound running jj processes by available logical
+    /// CPUs, and retain input order after draining all outcomes. Reads are
+    /// pinned to the planning operation so concurrent commands never
+    /// snapshot the workspace.
+    pub(crate) async fn identical_patches(
+        &self,
+        operation: &str,
+        pairs: &[(&str, &str)],
+    ) -> Vec<Result<bool, JjError>> {
+        let concurrency =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        self.identical_patches_with_limit(operation, pairs, concurrency)
+            .await
+    }
+
+    async fn identical_patches_with_limit(
+        &self,
+        operation: &str,
+        pairs: &[(&str, &str)],
+        concurrency: usize,
+    ) -> Vec<Result<bool, JjError>> {
+        let mut results: Vec<_> = futures::stream::iter(pairs.iter().copied().enumerate().map(
+            |(index, (from, to))| async move {
+                let result = self
+                    .runner
+                    .run_jj(&[
+                        "--at-op",
+                        operation,
+                        "interdiff",
+                        "--from",
+                        from,
+                        "--to",
+                        to,
+                        "--summary",
+                    ])
+                    .await;
+                (index, result.map(|output| output.trim().is_empty()))
+            },
+        ))
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+        results.sort_unstable_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, result)| result).collect()
     }
 
     /// Rebase survivors first. If that fails or conflicts, retain every local

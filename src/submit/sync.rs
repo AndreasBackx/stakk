@@ -204,7 +204,19 @@ pub async fn plan<R: JjRunner, F: Forge>(
                                     && target(c) == Some(new.commit_id.as_str())
                             })
                     });
-                    if !mapped || !jj.identical_patch(&old.commit_id, &new.commit_id).await? {
+                    if !mapped {
+                        return Err(LandedError::Unsafe(
+                            "unmapped or local-only patch in the original workspace stack".into(),
+                        ));
+                    }
+                }
+                let comparisons: Vec<_> = suffix
+                    .iter()
+                    .zip(path)
+                    .map(|(old, new)| (old.commit_id.as_str(), new.commit_id.as_str()))
+                    .collect();
+                for result in jj.identical_patches(&landed.operation, &comparisons).await {
+                    if !result? {
                         return Err(LandedError::Unsafe(
                             "unmapped or local-only patch in the original workspace stack".into(),
                         ));

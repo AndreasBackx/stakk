@@ -30,6 +30,10 @@ Stakk searches the last 100 jj operations for pre-fetch tracked targets,
 maps each original remaining commit to its current local and tracked remote bookmark,
 and verifies every patch against the selected published chain.
 Titles alone are never used to match commits.
+Patch comparisons run concurrently against the fixed planning operation, without snapshotting the working copy.
+The concurrency limit is the number of available logical CPUs reported by Rust's `std::thread::available_parallelism()`,
+falling back to one when detection fails.
+Comparison results are checked in stack order; forge traffic and mutations keep their existing ordering.
 Missing history, unmapped commits, local-only committed edits or different patches prevent cleanup.
 
 The current workspace's working-copy commit is rebased onto the published tip, preserving its edits and description;
