@@ -182,6 +182,22 @@ pub enum SubmitError {
         source: JjError,
     },
 
+    /// A batch push failed; some remote branches may already have changed.
+    #[error("failed to push bookmarks: {}", bookmarks.join(", "))]
+    #[diagnostic(
+        code(stakk::submit::batch_push_failed),
+        help(
+            "jj's error above says why. Local bookmarks in the failed batch were retained because \
+             remote publication may have partially succeeded; inspect `jj bookmark list \
+             --all-remotes` and re-run stakk after resolving the push error"
+        )
+    )]
+    BatchPushFailed {
+        bookmarks: Vec<String>,
+        #[source]
+        source: JjError,
+    },
+
     /// Failed to update the base branch of an existing PR.
     ///
     /// The help depends on why the forge refused, so it is a field: build
@@ -931,7 +947,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
     // of a failed run, and the next run presents it as pre-existing. Pushed
     // bookmarks stay: their remote branch (and possibly a PR) exists.
     let mut created: Vec<String> = Vec::new();
-    let mut pushed: HashSet<String> = HashSet::new();
+    let mut published_or_uncertain: HashSet<String> = HashSet::new();
     let mut stack_entries = Vec::new();
 
     // Returns the body that is currently live on GitHub for this bookmark:
@@ -961,11 +977,38 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             created.push(creation.bookmark_name.clone());
         }
 
+        // Only brand-new PR stacks take the batch path. Existing PRs may need
+        // push/base-update interleaving even when their planned bases match.
+        let batch_push = plan.bookmark_plans.len() > 1
+            && plan.bookmark_plans.iter().all(|bp| {
+                bp.needs_push
+                    && bp.needs_create
+                    && bp.existing_pr.is_none()
+                    && !bp.needs_base_update
+            });
+        if batch_push {
+            let names: Vec<&str> = plan
+                .bookmark_plans
+                .iter()
+                .map(|bp| bp.bookmark_name.as_str())
+                .collect();
+            pb.set_message(format!("Pushing {} bookmarks...", names.len()));
+            // A nonzero exit is not proof that no remote ref changed. Never
+            // delete local names from an uncertain batch during rollback.
+            published_or_uncertain.extend(names.iter().map(|name| (*name).to_string()));
+            jj.push_bookmarks(&names, &plan.remote)
+                .await
+                .map_err(|source| SubmitError::BatchPushFailed {
+                    bookmarks: names.iter().map(|name| (*name).to_string()).collect(),
+                    source,
+                })?;
+        }
+
         // Process each bookmark trunk-to-leaf: push, update base, create PR.
         // Each bookmark must be fully processed before the next is pushed to
         // prevent transient empty diffs that trigger GitHub auto-close (#35).
         for bp in &plan.bookmark_plans {
-            if bp.needs_push {
+            if bp.needs_push && !batch_push {
                 pb.set_message(format!("Pushing bookmark: {}", bp.bookmark_name));
                 jj.push_bookmark(&bp.bookmark_name, &plan.remote)
                     .await
@@ -973,7 +1016,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                         bookmark: bp.bookmark_name.clone(),
                         source,
                     })?;
-                pushed.insert(bp.bookmark_name.clone());
+                published_or_uncertain.insert(bp.bookmark_name.clone());
             }
 
             if bp.needs_base_update
@@ -1045,7 +1088,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
     if let Err(err) = outcome {
         let unpushed: Vec<&str> = created
             .iter()
-            .filter(|name| !pushed.contains(*name))
+            .filter(|name| !published_or_uncertain.contains(*name))
             .map(String::as_str)
             .collect();
         roll_back_unpushed_bookmarks(jj, &pb, &unpushed).await;
@@ -2293,21 +2336,28 @@ mod tests {
                 }
             }
             if args[0] == "git" && args[1] == "push" {
-                let bookmark = args
-                    .iter()
-                    .position(|a| *a == "--bookmark")
-                    .map(|i| args[i + 1].to_string())
-                    .unwrap_or_default();
+                let bookmarks: Vec<String> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "--bookmark")
+                    .map(|pair| pair[1].to_string())
+                    .collect();
                 let remote = args
                     .iter()
                     .position(|a| *a == "--remote")
                     .map(|i| args[i + 1].to_string())
                     .unwrap_or_default();
-                if let Some(ops) = &self.ops {
-                    ops.lock().unwrap().push(Op::Push(bookmark.clone()));
+                for bookmark in &bookmarks {
+                    if let Some(ops) = &self.ops {
+                        ops.lock().unwrap().push(Op::Push(bookmark.clone()));
+                    }
+                    self.push_calls
+                        .lock()
+                        .unwrap()
+                        .push((bookmark.clone(), remote.clone()));
                 }
-                let refused = self.fail_push.as_deref() == Some(bookmark.as_str());
-                self.push_calls.lock().unwrap().push((bookmark, remote));
+                let refused = bookmarks
+                    .iter()
+                    .any(|bookmark| self.fail_push.as_ref() == Some(bookmark));
                 if refused {
                     return futures_ready(Err(jj_refusal("jj git push")));
                 }
@@ -3296,14 +3346,73 @@ mod tests {
         }
     }
 
-    /// When jj refuses a push, the bookmarks this run created but never
-    /// pushed are deleted again, so the failed run leaves no stray bookmark
-    /// for the next run to present as pre-existing. The bookmark that was
-    /// pushed stays — its remote branch and PR exist.
+    #[tokio::test]
+    async fn new_stack_pushes_all_branches_before_creating_prs() {
+        let ops: OpLog = Arc::new(Mutex::new(Vec::new()));
+        let plan = two_new_bookmarks_plan();
+        let (runner, _) = MockJjRunner::new_with_ops(Arc::clone(&ops));
+        let forge = MockForge::new().with_ops(Arc::clone(&ops));
+        execute_submission_plan(
+            &plan,
+            &Jj::new(runner),
+            &forge,
+            &test_comment_env(),
+            StackPlacement::Ignore,
+            NativeStacks::Ignore,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec![
+                Op::CreateBookmark("feat-a".into()),
+                Op::CreateBookmark("feat-b".into()),
+                Op::Push("feat-a".into()),
+                Op::Push("feat-b".into()),
+                Op::CreatePr("feat-a".into()),
+                Op::CreatePr("feat-b".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_batch_push_retains_all_uncertain_bookmarks_and_creates_no_prs() {
+        for failed in ["feat-a", "feat-b"] {
+            let ops: OpLog = Arc::new(Mutex::new(Vec::new()));
+            let plan = two_new_bookmarks_plan();
+            let (runner, _) = MockJjRunner::new_with_ops(Arc::clone(&ops));
+            let forge = MockForge::new();
+            let err = execute_submission_plan(
+                &plan,
+                &Jj::new(runner.with_failing_push(failed)),
+                &forge,
+                &test_comment_env(),
+                StackPlacement::Ignore,
+                NativeStacks::Ignore,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, SubmitError::BatchPushFailed { bookmarks, .. } if bookmarks == ["feat-a", "feat-b"])
+            );
+            assert!(forge.created_prs.lock().unwrap().is_empty());
+            assert!(
+                !ops.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|op| matches!(op, Op::DeleteBookmark(_)))
+            );
+        }
+    }
+
+    /// A mixed stack keeps sequential pushes. Roll back only the new local
+    /// bookmarks that were never published when a later push fails.
     #[tokio::test]
     async fn execute_rolls_back_unpushed_bookmarks_when_a_push_fails() {
         let ops: OpLog = Arc::new(Mutex::new(Vec::new()));
-        let plan = two_new_bookmarks_plan();
+        let mut plan = two_new_bookmarks_plan();
+        plan.bookmark_plans[0].existing_pr = Some(make_pr(10, "feat-a", "main"));
+        plan.bookmark_plans[0].needs_create = false;
 
         let (runner, _push_calls) = MockJjRunner::new_with_ops(Arc::clone(&ops));
         let jj = Jj::new(runner.with_failing_push("feat-b"));
@@ -3331,18 +3440,16 @@ mod tests {
                 Op::CreateBookmark("feat-a".to_string()),
                 Op::CreateBookmark("feat-b".to_string()),
                 Op::Push("feat-a".to_string()),
-                Op::CreatePr("feat-a".to_string()),
                 Op::Push("feat-b".to_string()),
                 Op::DeleteBookmark("feat-b".to_string()),
             ],
         );
     }
 
-    /// The rollback keys on "created and not yet pushed", not on the push
-    /// failing: a forge failure after the first push still deletes the
-    /// bookmark further up the stack that was never pushed.
+    /// Once a new stack was batch-pushed, PR creation failure must not delete
+    /// its now-published local bookmarks.
     #[tokio::test]
-    async fn execute_rolls_back_unpushed_bookmarks_when_pr_creation_fails() {
+    async fn execute_retains_batch_published_bookmarks_when_pr_creation_fails() {
         let ops: OpLog = Arc::new(Mutex::new(Vec::new()));
         let plan = two_new_bookmarks_plan();
 
@@ -3373,8 +3480,8 @@ mod tests {
                 Op::CreateBookmark("feat-a".to_string()),
                 Op::CreateBookmark("feat-b".to_string()),
                 Op::Push("feat-a".to_string()),
+                Op::Push("feat-b".to_string()),
                 Op::CreatePr("feat-a".to_string()),
-                Op::DeleteBookmark("feat-b".to_string()),
             ],
         );
     }
@@ -3384,7 +3491,9 @@ mod tests {
     #[tokio::test]
     async fn execute_keeps_the_original_error_when_rollback_fails() {
         let ops: OpLog = Arc::new(Mutex::new(Vec::new()));
-        let plan = two_new_bookmarks_plan();
+        let mut plan = two_new_bookmarks_plan();
+        plan.bookmark_plans[1].existing_pr = Some(make_pr(11, "feat-b", "feat-a"));
+        plan.bookmark_plans[1].needs_create = false;
 
         let (runner, _push_calls) = MockJjRunner::new_with_ops(Arc::clone(&ops));
         let jj = Jj::new(runner.with_failing_push("feat-a").with_failing_delete());
