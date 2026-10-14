@@ -501,6 +501,59 @@ mod tests {
 
     // -- Tests --
 
+    #[tokio::test]
+    async fn shared_commit_file_lists_are_batched() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use crate::jj::types::Signature;
+
+        let calls = AtomicUsize::new(0);
+        let jj = Jj::new(MockJjRunner {
+            handler: |args: &[&str]| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if args[0] == "diff" {
+                    return Ok("shared.rs\n".into());
+                }
+                assert_eq!(args[0], "log");
+                assert!(args.contains(&"--ignore-working-copy"));
+                assert_eq!(args[2], "shared");
+                Ok(r#"{"commit_id":"shared","files":["shared.rs"]}"#.into())
+            },
+        });
+        let signature = Signature {
+            name: "T".into(),
+            email: "t@t.t".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+        };
+        let segment = BookmarkSegment {
+            bookmark_names: vec!["shared".into()],
+            change_id: "shared".into(),
+            commits: vec![SegmentCommit {
+                commit_id: "shared".into(),
+                change_id: "shared".into(),
+                description: String::new(),
+                author: signature.clone(),
+                committer: signature,
+                short_change_id: "sh".into(),
+                files: vec![],
+                is_immutable: false,
+                local_bookmark_names: vec!["shared".into()],
+            }],
+        };
+        let mut stacks = vec![
+            BranchStack {
+                segments: vec![segment]
+            };
+            2
+        ];
+        fetch_file_lists(&jj, &mut stacks).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for stack in stacks {
+            assert_eq!(stack.segments[0].commits[0].files, vec!["shared.rs"]);
+        }
+    }
+
     /// Simple linear stack: trunk -> `bm_a` -> `bm_b`
     ///
     /// Bookmark list returns [`bm_b`, `bm_a`].
