@@ -28,7 +28,8 @@ fn fixture_count(edited: bool, count: usize) -> tempfile::TempDir {
     fs::write(
         dir.path().join("jj.toml"),
         "[user]\nname = 'Test'\nemail = 'test@example.com'\n[revset-aliases]\n\"trunk()\" = \
-         'main'\n\"immutable_heads()\" = 'present(main)'\n",
+         'main'\n\"immutable_heads()\" = 'present(main)'\n[git]\nabandon-unreachable-commits = \
+         false\n",
     )
     .unwrap();
     jj(dir.path(), &["git", "init"]);
@@ -300,5 +301,121 @@ fn reconciliation_refuses_other_workspaces() {
         String::from_utf8_lossy(&output.stderr).contains("another workspace"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn rewritten_fixture() -> (tempfile::TempDir, tempfile::TempDir, String) {
+    let dir = fixture(false);
+    let remote = tempfile::tempdir().unwrap();
+    fs::write(
+        remote.path().join("jj.toml"),
+        fs::read(dir.path().join("jj.toml")).unwrap(),
+    )
+    .unwrap();
+    jj(remote.path(), &["git", "init", "--no-colocate"]);
+    jj(dir.path(), &["git", "remote", "remove", "origin"]);
+    jj(
+        dir.path(),
+        &[
+            "git",
+            "remote",
+            "add",
+            "origin",
+            remote.path().join(".jj/repo/store/git").to_str().unwrap(),
+        ],
+    );
+    let old = jj(
+        dir.path(),
+        &["log", "-r", "@--", "--no-graph", "-T", "commit_id"],
+    );
+    jj(
+        dir.path(),
+        &["bookmark", "create", "landed-local", "-r", &old],
+    );
+    jj(dir.path(), &["bookmark", "create", "remaining", "-r", "@-"]);
+    jj(
+        dir.path(),
+        &[
+            "git",
+            "push",
+            "--remote",
+            "origin",
+            "--bookmark",
+            "main",
+            "--bookmark",
+            "landed-local",
+            "--bookmark",
+            "remaining",
+        ],
+    );
+    jj(remote.path(), &["git", "import"]);
+    jj(remote.path(), &["new", "main", "-m", "remaining"]);
+    fs::write(remote.path().join("remaining"), "remaining\n").unwrap();
+    jj(
+        remote.path(),
+        &[
+            "bookmark",
+            "set",
+            "remaining",
+            "--allow-backwards",
+            "-r",
+            "@",
+        ],
+    );
+    jj(remote.path(), &["bookmark", "delete", "landed-local"]);
+    jj(remote.path(), &["git", "export"]);
+    jj(dir.path(), &["git", "fetch", "--remote", "origin"]);
+    jj(
+        dir.path(),
+        &[
+            "git",
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/example/test.git",
+        ],
+    );
+    (dir, remote, old)
+}
+
+#[test]
+fn rewritten_bookmarks_reconcile_the_original_workspace() {
+    let (dir, _remote, _old) = rewritten_fixture();
+    let before = jj(
+        dir.path(),
+        &["op", "log", "--no-graph", "--limit", "1", "-T", "id"],
+    );
+    let output = submit_at(dir.path(), true, "remaining");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("original workspace stack"));
+    assert_eq!(
+        before,
+        jj(
+            dir.path(),
+            &["op", "log", "--no-graph", "--limit", "1", "-T", "id"]
+        )
+    );
+}
+
+#[test]
+fn rewritten_bookmarks_do_not_discard_local_only_edits() {
+    let (dir, _remote, _old) = rewritten_fixture();
+    jj(dir.path(), &["edit", "@-"]);
+    fs::write(dir.path().join("remaining"), "local-only edit\n").unwrap();
+    jj(dir.path(), &["new"]);
+    let output = submit_at(dir.path(), true, "remaining");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("local-only"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        jj(dir.path(), &["file", "show", "-r", "@-", "remaining"]),
+        "local-only edit"
     );
 }
