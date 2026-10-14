@@ -1081,6 +1081,7 @@ mod tests {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
                 assert_eq!(args[0], "log");
+                assert!(args.contains(&"--ignore-working-copy"));
                 // Check the revset is constructed correctly
                 let revset = args[2];
                 assert!(revset.contains(".."));
@@ -1121,6 +1122,7 @@ mod tests {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
                 assert_eq!(args[0], "log");
+                assert!(args.contains(&"--ignore-working-copy"));
                 assert_eq!(args[2], "custom-heads-revset");
                 Ok(r#"{"commit":{"commit_id":"h1","parents":["c_a"],"change_id":"ch_h1","description":"unbookmarked head","author":{"name":"A","email":"a@b.c","timestamp":"T"},"committer":{"name":"A","email":"a@b.c","timestamp":"T"}},"local_bookmarks":[],"remote_bookmarks":[],"immutable":false,"short_change_id":"ch_h"}"#.to_string())
             },
