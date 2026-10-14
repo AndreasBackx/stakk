@@ -5,6 +5,7 @@
 
 mod progress;
 mod push;
+pub mod sync;
 mod trailers;
 
 use std::collections::HashMap;
@@ -2635,6 +2636,15 @@ mod tests {
     }
 
     impl Forge for MockForge {
+        async fn get_pr_history(
+            &self,
+            _head: &str,
+        ) -> Result<Vec<crate::forge::PrHistory>, ForgeError> {
+            Ok(vec![])
+        }
+        async fn branch_exists(&self, _head: &str) -> Result<bool, ForgeError> {
+            Ok(true)
+        }
         async fn get_open_pr_branches(&self) -> Result<Vec<PrBranchState>, ForgeError> {
             let mut calls = self.publication_lookups.lock().unwrap();
             let call = *calls;

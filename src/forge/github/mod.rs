@@ -61,6 +61,59 @@ impl GitHubForge {
 }
 
 impl Forge for GitHubForge {
+    async fn get_pr_history(&self, head: &str) -> Result<Vec<super::PrHistory>, ForgeError> {
+        let page = self
+            .client
+            .pulls(&self.owner, &self.repo)
+            .list()
+            .head(format!("{}:{head}", self.owner))
+            .state(octocrab::params::State::All)
+            .per_page(100)
+            .send()
+            .await
+            .map_err(map_octocrab_error)?;
+        let prs = self
+            .client
+            .all_pages(page)
+            .await
+            .map_err(map_octocrab_error)?;
+        let full_name = format!("{}/{}", self.owner, self.repo);
+        Ok(prs
+            .into_iter()
+            .filter(|p| p.head.ref_field == head)
+            .map(|p| super::PrHistory {
+                number: p.number,
+                head_commit: p.head.sha,
+                head_in_repo: p
+                    .head
+                    .repo
+                    .as_ref()
+                    .is_some_and(|r| r.full_name.as_deref() == Some(full_name.as_str())),
+                merged: p.merged_at.is_some(),
+                closed: p.state == Some(octocrab::models::IssueState::Closed),
+                merge_commit: p.merge_commit_sha,
+            })
+            .collect())
+    }
+
+    async fn branch_exists(&self, head: &str) -> Result<bool, ForgeError> {
+        match self
+            .client
+            .repos(&self.owner, &self.repo)
+            .branches()
+            .get(super::encode_branch(head))
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(octocrab::Error::GitHub { source, .. })
+                if source.status_code == http::StatusCode::NOT_FOUND =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(map_octocrab_error(e)),
+        }
+    }
+
     async fn get_open_pr_branches(&self) -> Result<Vec<PrBranchState>, ForgeError> {
         let page = self
             .client

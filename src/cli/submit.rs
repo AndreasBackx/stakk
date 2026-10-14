@@ -112,9 +112,11 @@ impl std::fmt::Display for NativeStacks {
 pub struct SubmitArgs {
     /// Reconcile an identical local prefix already landed in fetched trunk.
     ///
-    /// No fetch is performed. Rebase the remaining stack and remove redundant
-    /// local copies before submission. Refuse differing patches, referenced
-    /// local copies, side branches, and other workspaces. With --dry-run,
+    /// No fetch is performed. Reconcile a stale workspace with the selected
+    /// published stack using pre-fetch tracked targets, or rebase a remaining
+    /// local stack onto trunk. Forget local bookmarks only with verified
+    /// merged-PR and deleted-branch evidence. Refuse local-only edits, unsafe
+    /// references, side branches, and other workspaces. With --dry-run,
     /// print the reconciliation plan and stop before submission planning.
     #[arg(long, env = "STAKK_SYNC_LANDED", default_value = "false", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", verbatim_doc_comment)]
     pub sync_landed: bool,

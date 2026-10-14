@@ -164,6 +164,30 @@ pub struct PrBranchState {
     pub base_commit: String,
 }
 
+/// Lifecycle evidence used only for conservative local bookmark cleanup.
+#[derive(Debug, Clone)]
+pub struct PrHistory {
+    pub number: u64,
+    pub head_commit: String,
+    pub head_in_repo: bool,
+    pub merged: bool,
+    pub closed: bool,
+    pub merge_commit: Option<String>,
+}
+
+pub(crate) fn encode_branch(branch: &str) -> String {
+    branch
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
 /// A comment on a pull request.
 #[derive(Debug, Clone)]
 pub struct Comment {
@@ -186,6 +210,19 @@ pub struct CreatePrParams {
 /// All methods return forge-agnostic types. Implementations handle the
 /// translation to/from forge-specific APIs.
 pub trait Forge: Send + Sync {
+    /// All PRs for a branch, including closed/merged and reused branch names.
+    fn get_pr_history(
+        &self,
+        head: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<PrHistory>, ForgeError>> + Send;
+
+    /// Confirm deletion against the live forge; cached jj refs alone are
+    /// insufficient.
+    fn branch_exists(
+        &self,
+        head: &str,
+    ) -> impl std::future::Future<Output = Result<bool, ForgeError>> + Send;
+
     /// Branch snapshots for all open PRs, including those outside a submission.
     fn get_open_pr_branches(
         &self,

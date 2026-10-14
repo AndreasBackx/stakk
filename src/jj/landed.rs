@@ -16,6 +16,10 @@ pub enum LandedError {
     #[diagnostic(transparent)]
     Jj(#[from] JjError),
 
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Forge(#[from] crate::forge::ForgeError),
+
     #[error("cannot sync landed changes: {0}")]
     #[diagnostic(
         code(stakk::jj::unsafe_landed_sync),
@@ -32,11 +36,12 @@ pub struct LandedPlan {
     pub change_ids: Vec<String>,
     pub trunk: String,
     pub remaining_root: Option<String>,
+    pub bookmark_removals: Vec<String>,
     operation: String,
 }
 
 impl<R: JjRunner> Jj<R> {
-    async fn landed_log(&self, revset: &str) -> Result<Vec<LogEntry>, JjError> {
+    pub(crate) async fn landed_log(&self, revset: &str) -> Result<Vec<LogEntry>, JjError> {
         let mut entries: Vec<LogEntry> = Vec::new();
         loop {
             let page_revset = match entries.last() {
@@ -70,6 +75,14 @@ impl<R: JjRunner> Jj<R> {
     pub async fn plan_landed(
         &self,
         path: &[SegmentCommit],
+    ) -> Result<Option<LandedPlan>, LandedError> {
+        self.plan_landed_with_cleanup(path, &[]).await
+    }
+
+    pub async fn plan_landed_with_cleanup(
+        &self,
+        path: &[SegmentCommit],
+        cleanup: &[String],
     ) -> Result<Option<LandedPlan>, LandedError> {
         let operation = self
             .runner
@@ -163,18 +176,7 @@ impl<R: JjRunner> Jj<R> {
                 ));
             }
         }
-        let prefix = local.join(" | ");
-        if !self
-            .resolve_revset(&format!(
-                "({prefix}) & (bookmarks() | remote_bookmarks() | tags() | working_copies())"
-            ))
-            .await?
-            .is_empty()
-        {
-            return Err(LandedError::Unsafe(
-                "landed local copies still have bookmarks, tags, or workspaces".into(),
-            ));
-        }
+        self.validate_obsolete_refs(&local, cleanup).await?;
         if !self
             .resolve_revset(&format!("{root}:: & (working_copies() ~ @)"))
             .await?
@@ -189,13 +191,64 @@ impl<R: JjRunner> Jj<R> {
             .iter()
             .find(|c| c.parents.contains(last))
             .map(|c| c.commit_id.clone());
+        let bookmark_removals = cleanup
+            .iter()
+            .filter(|name| {
+                path[..local.len()]
+                    .iter()
+                    .any(|c| c.local_bookmark_names.contains(name))
+            })
+            .cloned()
+            .collect();
         Ok(Some(LandedPlan {
             local,
             change_ids,
             trunk: trunk.clone(),
             remaining_root,
+            bookmark_removals,
             operation,
         }))
+    }
+
+    pub(crate) async fn validate_obsolete_refs(
+        &self,
+        local: &[String],
+        cleanup: &[String],
+    ) -> Result<(), LandedError> {
+        let prefix = local.join(" | ");
+        if !self
+            .resolve_revset(&format!("({prefix}) & (tags() | working_copies())"))
+            .await?
+            .is_empty()
+        {
+            return Err(LandedError::Unsafe(
+                "landed local copies still have bookmarks, tags, or workspaces".into(),
+            ));
+        }
+        for reference in self.bookmark_refs().await? {
+            if reference
+                .target
+                .iter()
+                .flatten()
+                .any(|id| local.contains(id))
+                && !(cleanup.contains(&reference.name)
+                    && matches!(reference.remote.as_deref(), None | Some("git")))
+            {
+                return Err(LandedError::Unsafe(
+                    "landed local copies still have bookmarks, tags, or workspaces".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn identical_patch(&self, from: &str, to: &str) -> Result<bool, JjError> {
+        Ok(self
+            .runner
+            .run_jj(&["interdiff", "--from", from, "--to", to, "--summary"])
+            .await?
+            .trim()
+            .is_empty())
     }
 
     /// Rebase survivors first. If that fails or conflicts, retain every local
@@ -222,6 +275,11 @@ impl<R: JjRunner> Jj<R> {
                         .into(),
                 ));
             }
+        }
+        if !plan.bookmark_removals.is_empty() {
+            let mut args = vec!["bookmark", "forget", "--"];
+            args.extend(plan.bookmark_removals.iter().map(String::as_str));
+            self.runner.run_jj(&args).await?;
         }
         let mut args = vec!["abandon"];
         args.extend(plan.local.iter().map(String::as_str));

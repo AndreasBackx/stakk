@@ -35,6 +35,7 @@ fn plan() -> LandedPlan {
         change_ids: vec!["change1".into(), "change2".into()],
         trunk: "trunk".into(),
         remaining_root: Some("remaining".into()),
+        bookmark_removals: vec![],
         operation: "operation".into(),
     }
 }

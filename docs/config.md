@@ -98,7 +98,7 @@ heads_revset = "heads((mine() ~ empty() ~ immutable()) & trunk()..)"
 # or "all"
 sync_pr_content = "all"
 
-# Reconcile identical local changes already landed in fetched trunk
+# Reconcile landed changes and a stale workspace with its published stack
 # before submission (default: false). See `stakk docs landed`.
 sync_landed = false
 

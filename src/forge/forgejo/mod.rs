@@ -173,6 +173,56 @@ impl<T: Transport> ForgejoForge<T> {
 }
 
 impl<T: Transport> Forge for ForgejoForge<T> {
+    async fn get_pr_history(&self, head: &str) -> Result<Vec<super::PrHistory>, ForgeError> {
+        let mut result = Vec::new();
+        let mut page = 1;
+        loop {
+            let route =
+                self.repo_route(&format!("/pulls?state=all&page={page}&limit={PAGE_LIMIT}"));
+            let prs: Vec<types::PrHistoryDto> = self.send_json(Method::GET, &route, None).await?;
+            let count = prs.len();
+            result.extend(
+                prs.into_iter()
+                    .filter(|p| p.head.ref_name == head)
+                    .map(|p| super::PrHistory {
+                        number: p.number,
+                        head_commit: p.head.sha,
+                        head_in_repo: p.head.repo_id == p.base.repo_id,
+                        merged: p.merged,
+                        closed: p.state == "closed",
+                        merge_commit: p.merge_commit_sha,
+                    }),
+            );
+            if count < PAGE_LIMIT {
+                return Ok(result);
+            }
+            page += 1;
+        }
+    }
+
+    async fn branch_exists(&self, head: &str) -> Result<bool, ForgeError> {
+        let request = self.build_request(
+            Method::GET,
+            &self.repo_route(&format!("/branches/{}", super::encode_branch(head))),
+            None,
+        )?;
+        let response = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|e| ForgeError::Api {
+                message: e.to_string(),
+                source: Box::new(e),
+            })?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !response.status().is_success() {
+            return Err(map_forgejo_error(response.status(), response.body()));
+        }
+        Ok(true)
+    }
+
     async fn get_open_pr_branches(&self) -> Result<Vec<super::PrBranchState>, ForgeError> {
         let mut result = Vec::new();
         let mut page = 1;
@@ -505,6 +555,62 @@ mod tests {
             })
             .collect();
         serde_json::to_string(&comments).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lifecycle_history_reads_closed_prs_and_keeps_reused_branch_names() {
+        let mut merged: serde_json::Value = serde_json::from_str(PULL_REQUEST_CREATE).unwrap();
+        merged["state"] = "closed".into();
+        merged["merged"] = true.into();
+        merged["merge_commit_sha"] = "landed".into();
+        let mut closed = merged.clone();
+        closed["number"] = 2.into();
+        closed["merged"] = false.into();
+        let body = serde_json::to_string(&vec![merged, closed]).unwrap();
+        let forge = forge(vec![response(200, &body)]);
+        let history = forge.get_pr_history("feat-a").await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history[0].merged && history[0].closed && history[0].head_in_repo);
+        assert_eq!(history[0].merge_commit.as_deref(), Some("landed"));
+        assert!(!history[1].merged && history[1].closed);
+        assert_requests(
+            &forge,
+            &[Expected {
+                method: Method::GET,
+                route: "/repos/stakk/probe/pulls?state=all&page=1&limit=50",
+                body: None,
+            }],
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_history_walks_all_pages() {
+        let first = page_of_pulls(PAGE_LIMIT, 1, "feat");
+        let last = page_of_pulls(1, 51, "feat");
+        let forge = forge(vec![response(200, &first), response(200, &last)]);
+        assert_eq!(forge.get_pr_history("feat-51").await.unwrap().len(), 1);
+        assert_eq!(forge.transport.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_a_branch_404_is_deletion_evidence() {
+        let forge = forge(vec![
+            response(404, "{}"),
+            response(200, "{}"),
+            response(403, "{}"),
+        ]);
+        assert!(!forge.branch_exists("feature/one").await.unwrap());
+        assert!(forge.branch_exists("feature/one").await.unwrap());
+        assert!(matches!(
+            forge.branch_exists("feature/one").await,
+            Err(ForgeError::AuthFailed { .. })
+        ));
+        assert!(
+            forge.transport.requests.lock().unwrap()[0]
+                .uri()
+                .to_string()
+                .ends_with("/branches/feature%2Fone")
+        );
     }
 
     #[tokio::test]

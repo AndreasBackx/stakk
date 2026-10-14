@@ -304,13 +304,31 @@ async fn run_submission<F: Forge>(
     let (analysis, bookmark_creations) = match selection {
         Some(mut result) => {
             if args.sync_landed
-                && let Some(landed) = jj.plan_landed(&result.path).await?
+                && let Some(sync) =
+                    submit::sync::plan(&jj, &forge, &result.path, remote_name).await?
             {
-                println!(
-                    "{} change(s) already landed; rebase the remaining stack onto trunk and \
-                     remove redundant local copies.",
-                    landed.local.len()
-                );
+                let landed = sync.landed;
+                if sync.rewritten > 0 {
+                    println!(
+                        "Reconcile original workspace stack: {} landed change(s), {} rewritten \
+                         change(s); preserve working-copy edits and retire {} obsolete local \
+                         copies.",
+                        landed.local.len() - sync.rewritten,
+                        sync.rewritten,
+                        landed.local.len()
+                    );
+                } else {
+                    println!(
+                        "{} change(s) already landed; rebase the remaining stack onto trunk and \
+                         remove redundant local copies.",
+                        landed.local.len()
+                    );
+                }
+                for bookmark in &landed.bookmark_removals {
+                    println!(
+                        "  Forget local bookmark {bookmark} (merged PR, deleted remote branch)."
+                    );
+                }
                 if args.dry_run {
                     println!(
                         "DRY RUN — no changes will be made. Re-run without --dry-run to reconcile \
@@ -348,6 +366,11 @@ async fn run_submission<F: Forge>(
                             "selected tip is no longer in the refreshed graph".into(),
                         )
                     })?;
+            } else if args.sync_landed {
+                println!(
+                    "No landed prefix or equivalent original workspace stack found in the \
+                     selected stack."
+                );
             }
             let analysis = submit::analysis_from_selection(
                 &result.path,

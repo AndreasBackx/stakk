@@ -43,6 +43,16 @@ pub struct PrBranchDto {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct PrHistoryDto {
+    pub number: u64,
+    pub head: PrBranchRefDto,
+    pub base: PrBranchRefDto,
+    pub state: String,
+    pub merged: bool,
+    pub merge_commit_sha: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct PrBranchRefDto {
     #[serde(rename = "ref")]
     pub ref_name: String,
