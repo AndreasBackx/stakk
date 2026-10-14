@@ -811,9 +811,22 @@ async fn roll_back_unpushed_bookmarks<R: JjRunner>(
     pb: &indicatif::ProgressBar,
     names: &[&str],
 ) {
+    if names.len() > 1 {
+        pb.set_message("Deleting unpushed bookmarks...");
+        if jj.delete_bookmarks(names).await.is_ok() {
+            for name in names {
+                pb.println(format!(
+                    "  Deleted bookmark {name} — created in this run, never pushed."
+                ));
+            }
+            return;
+        }
+        // A missing or concurrently changed name must not prevent best-effort
+        // cleanup of the others. Retry individually after a batch failure.
+    }
     for name in names {
         pb.set_message(format!("Deleting bookmark: {name}"));
-        match jj.delete_bookmark(name).await {
+        match jj.delete_bookmarks(&[name]).await {
             Ok(()) => pb.println(format!(
                 "  Deleted bookmark {name} — created in this run, never pushed."
             )),
@@ -2269,9 +2282,11 @@ mod tests {
             }
             if args[0] == "bookmark" && args[1] == "delete" {
                 if let Some(ops) = &self.ops {
-                    ops.lock()
-                        .unwrap()
-                        .push(Op::DeleteBookmark(args[2].to_string()));
+                    for name in args.iter().skip(3) {
+                        ops.lock()
+                            .unwrap()
+                            .push(Op::DeleteBookmark((*name).to_string()));
+                    }
                 }
                 if self.fail_delete {
                     return futures_ready(Err(jj_refusal("jj bookmark delete")));
@@ -3398,6 +3413,8 @@ mod tests {
                 Op::CreateBookmark("feat-a".to_string()),
                 Op::CreateBookmark("feat-b".to_string()),
                 Op::Push("feat-a".to_string()),
+                Op::DeleteBookmark("feat-a".to_string()),
+                Op::DeleteBookmark("feat-b".to_string()),
                 Op::DeleteBookmark("feat-a".to_string()),
                 Op::DeleteBookmark("feat-b".to_string()),
             ],

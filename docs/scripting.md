@@ -39,6 +39,8 @@ a failed submission can therefore have completed some of its writes.
 Re-run the submission to converge on the requested state.
 Distinct native stacks are dissolved concurrently,
 but all required dissolutions finish before retargeting PRs or creating a replacement stack.
+Rollback deletes bookmarks known to be unpushed in one jj command,
+falling back to individual deletion attempts if that command fails.
 
 ## Debugging jj parse errors
 
