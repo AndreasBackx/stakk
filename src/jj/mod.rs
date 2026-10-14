@@ -613,6 +613,16 @@ mod tests {
     // -- parse_log_entries tests --
 
     #[test]
+    fn parse_log_entries_conflicted_bookmark_with_absent_target() {
+        // jj 0.46 emits null for the absent side of a modify/delete conflict.
+        let input = r#"{"commit":{"commit_id":"abc","parents":[],"change_id":"xyz","description":"desc\n","author":{"name":"A","email":"a@b.c","timestamp":"T"},"committer":{"name":"A","email":"a@b.c","timestamp":"T"}},"local_bookmarks":[{"name":"conflict","target":["abc","def",null]}],"immutable":false,"short_change_id":"xyz"}"#;
+        let entries = parse_log_entries(input).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].commit_id, "abc");
+        assert_eq!(entries[0].local_bookmark_names, vec!["conflict"]);
+    }
+
+    #[test]
     fn parse_log_entries_single() {
         let input = r#"{"commit":{"commit_id":"abc","parents":["def"],"change_id":"xyz","description":"desc\n","author":{"name":"A","email":"a@b.c","timestamp":"T"},"committer":{"name":"A","email":"a@b.c","timestamp":"T"}},"local_bookmarks":[{"name":"feat","target":["abc"]}],"immutable":false,"short_change_id":"xyz"}"#;
         let entries = parse_log_entries(input).unwrap();

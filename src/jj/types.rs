@@ -31,7 +31,8 @@ pub struct Signature {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommitRefData {
     pub name: String,
-    /// Target commit IDs. Nothing reads them, but the field has no
+    /// Target commit IDs, with null for an absent side of a bookmark conflict.
+    /// Nothing reads them, but the field has no
     /// `#[serde(default)]` on purpose: it keeps jj's `CommitRef` shape a hard
     /// parse contract, so a template change that drops `target` fails loudly
     /// as a `ParseError` — the same rule as `LogEntryRaw::immutable`.
@@ -43,7 +44,7 @@ pub struct CommitRefData {
                       `deserialize_commit_ref_local` pins that it arrives"
         )
     )]
-    pub target: Vec<String>,
+    pub target: Vec<Option<String>>,
     #[serde(default)]
     pub remote: Option<String>,
 }
@@ -149,7 +150,7 @@ mod tests {
         let json = r#"{"name":"main","target":["4fcf70e0abc"]}"#;
         let cr: CommitRefData = serde_json::from_str(json).unwrap();
         assert_eq!(cr.name, "main");
-        assert_eq!(cr.target, vec!["4fcf70e0abc"]);
+        assert_eq!(cr.target, vec![Some("4fcf70e0abc".to_string())]);
         assert!(cr.remote.is_none());
     }
 
@@ -164,6 +165,35 @@ mod tests {
         let cr: CommitRefData = serde_json::from_str(json).unwrap();
         assert_eq!(cr.name, "main");
         assert_eq!(cr.remote.as_deref(), Some("origin"));
+    }
+
+    #[test]
+    fn deserialize_commit_ref_conflict_targets() {
+        for remote in [None, Some("origin")] {
+            let json = serde_json::json!({
+                "name": "conflict",
+                "remote": remote,
+                "target": ["abc", "def", null],
+                "tracking_target": [null],
+            });
+            let cr: CommitRefData = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                cr.target,
+                vec![Some("abc".into()), Some("def".into()), None]
+            );
+            assert_eq!(cr.remote.as_deref(), remote);
+        }
+    }
+
+    #[test]
+    fn deserialize_commit_ref_requires_a_target_array() {
+        for json in [
+            r#"{"name":"main"}"#,
+            r#"{"name":"main","target":null}"#,
+            r#"{"name":"main","target":[123]}"#,
+        ] {
+            assert!(serde_json::from_str::<CommitRefData>(json).is_err());
+        }
     }
 
     #[test]
