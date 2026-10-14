@@ -9,9 +9,11 @@ pub mod runner;
 pub mod types;
 pub mod version;
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use miette::Diagnostic;
+use serde::Deserialize;
 use thiserror::Error;
 
 use crate::jj::runner::JjRunner;
@@ -97,6 +99,14 @@ const BUILTIN_TRUNK_CANDIDATES: [(&str, &str); 6] = [
     ("master", "upstream"),
     ("trunk", "upstream"),
 ];
+
+const FILES_TEMPLATE: &str = r#""{\"commit_id\":" ++ json(commit_id) ++ ",\"files\":" ++ json(diff.files().map(|f| f.display_diff_path())) ++ "}\n""#;
+
+#[derive(Deserialize)]
+struct CommitFiles {
+    commit_id: String,
+    files: Vec<String>,
+}
 
 /// Main interface for interacting with `jj`.
 pub struct Jj<R: JjRunner> {
@@ -314,20 +324,50 @@ impl<R: JjRunner> Jj<R> {
         .await
     }
 
-    /// Get the list of files changed by a specific commit.
-    pub async fn get_diff_files(&self, commit_id: &str) -> Result<Vec<String>, JjError> {
-        let output = self
-            .runner
-            .run_jj(&["diff", "-r", commit_id, "--name-only"])
-            .await?;
-
-        Ok(output
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect())
+    /// Fetch changed paths once per commit, in bounded batches. Graph discovery
+    /// has already snapshotted the working copy; these explicit IDs need no
+    /// scan.
+    pub async fn get_diff_files(
+        &self,
+        commit_ids: &[String],
+    ) -> Result<HashMap<String, Vec<String>>, JjError> {
+        let mut files = HashMap::new();
+        for batch in commit_ids.chunks(100) {
+            let revset = batch.join(" | ");
+            let entries = self
+                .run_parsed(
+                    &[
+                        "log",
+                        "-r",
+                        &revset,
+                        "--no-graph",
+                        "--ignore-working-copy",
+                        "-T",
+                        FILES_TEMPLATE,
+                    ],
+                    parse_commit_files,
+                )
+                .await?;
+            for entry in entries {
+                files.insert(entry.commit_id, entry.files);
+            }
+        }
+        Ok(files)
     }
+}
+
+fn parse_commit_files(output: &str) -> Result<Vec<CommitFiles>, JjError> {
+    output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).map_err(|source| JjError::ParseError {
+                context: "commit file lists".into(),
+                command: String::new(),
+                source,
+            })
+        })
+        .collect()
 }
 
 fn parse_bookmarks(output: &str) -> Result<Vec<Bookmark>, JjError> {
@@ -499,6 +539,67 @@ mod tests {
     use super::*;
 
     // -- parse_bookmarks tests --
+
+    #[tokio::test]
+    async fn file_list_batches_are_bounded_and_keep_empty_commits() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let calls = AtomicUsize::new(0);
+        let jj = Jj::new(MockJjRunner {
+            handler: |args: &[&str]| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(args[0], "log");
+                assert!(args.contains(&"--ignore-working-copy"));
+                assert!(!args.contains(&"--limit"));
+                let ids: Vec<_> = args[2].split(" | ").collect();
+                assert!(ids.len() <= 100);
+                Ok(ids
+                    .iter()
+                    .map(|id| format!(r#"{{"commit_id":"{id}","files":[]}}"#))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            },
+        });
+        assert!(jj.get_diff_files(&[]).await.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let ids: Vec<_> = (0..201).map(|i| format!("c{i}")).collect();
+        let files = jj.get_diff_files(&ids).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(files.len(), 201);
+        assert!(files.values().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn file_lists_preserve_json_paths_and_require_files() {
+        let files = parse_commit_files(
+            r#"{"commit_id":"c1","files":["space name.rs","quote\".rs","line\nbreak.rs","{old => new}.rs"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            files[0].files,
+            vec![
+                "space name.rs",
+                "quote\".rs",
+                "line\nbreak.rs",
+                "{old => new}.rs"
+            ]
+        );
+        assert!(parse_commit_files(r#"{"commit_id":"c1"}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn file_list_parse_error_keeps_command() {
+        let jj = Jj::new(MockJjRunner {
+            handler: |_| Ok("not json".into()),
+        });
+        let error = jj.get_diff_files(&["c1".into()]).await.unwrap_err();
+        let JjError::ParseError { command, .. } = error else {
+            panic!("expected parse error");
+        };
+        assert!(command.contains("--ignore-working-copy"));
+        assert!(command.contains("c1"));
+    }
 
     #[test]
     fn parse_bookmarks_single() {

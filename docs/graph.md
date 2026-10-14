@@ -37,6 +37,7 @@ Sparse is a strict subset of full (same names, types, values), and both report t
 
 One entry per leaf, segments trunk-to-leaf.
 Shared ancestor segments are repeated in full in every stack containing them, so each entry is self-contained.
+Their changed-file lists are read once per commit in batches, not once per stack.
 
 **The order is not part of the contract.**
 It follows commit recency, so `stacks[0]` changes whenever anyone commits, and it is not the TUI's leaf numbering.
