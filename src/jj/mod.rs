@@ -9,6 +9,7 @@ pub mod runner;
 pub mod types;
 pub mod version;
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use miette::Diagnostic;
@@ -17,6 +18,8 @@ use thiserror::Error;
 use crate::jj::runner::JjRunner;
 use crate::jj::types::Bookmark;
 use crate::jj::types::BookmarkEntryRaw;
+use crate::jj::types::BookmarkPushState;
+use crate::jj::types::CommitRefData;
 use crate::jj::types::GitRemote;
 use crate::jj::types::LogEntry;
 use crate::jj::types::LogEntryRaw;
@@ -71,6 +74,7 @@ const BOOKMARK_TEMPLATE: &str =
 // line. Deliberately does not go through `BOOKMARK_TEMPLATE`, whose parser
 // drops conflicted bookmarks (no normal target) — those names are still taken.
 const BOOKMARK_NAME_TEMPLATE: &str = r#"json(self.name()) ++ "\n""#;
+const BOOKMARK_REF_TEMPLATE: &str = r#"json(self) ++ "\n""#;
 
 // Template for `jj log` when only commit ids matter: one JSON string per line.
 pub(crate) const COMMIT_ID_TEMPLATE: &str = r#"json(commit_id) ++ "\n""#;
@@ -137,6 +141,43 @@ impl<R: JjRunner> Jj<R> {
             parse_bookmark_names,
         )
         .await
+    }
+
+    /// One query for local refs and all recorded remote refs. This uses jj's
+    /// cached view, like its own no-op push decision; it does not fetch.
+    pub async fn get_bookmark_push_states(
+        &self,
+        remote: &str,
+    ) -> Result<HashMap<String, BookmarkPushState>, JjError> {
+        let refs = self
+            .run_parsed(
+                &[
+                    "bookmark",
+                    "list",
+                    "--all-remotes",
+                    "-T",
+                    BOOKMARK_REF_TEMPLATE,
+                ],
+                parse_commit_refs,
+            )
+            .await?;
+        let mut states: HashMap<String, BookmarkPushState> = HashMap::new();
+        for reference in refs {
+            let target = match reference.target.as_slice() {
+                [Some(target)] => Some(target.clone()),
+                _ => None,
+            };
+            match reference.remote.as_deref() {
+                None => states.entry(reference.name).or_default().local_target = target,
+                Some(name) if name == remote => {
+                    let state = states.entry(reference.name).or_default();
+                    state.remote_target = target;
+                    state.tracked = reference.tracking_target.is_some();
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(states)
     }
 
     /// Get log entries for a revision range, paginated.
@@ -310,6 +351,21 @@ impl<R: JjRunner> Jj<R> {
             .map(String::from)
             .collect())
     }
+}
+
+fn parse_commit_refs(output: &str) -> Result<Vec<CommitRefData>, JjError> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            serde_json::from_str(line).map_err(|source| JjError::ParseError {
+                context: "bookmark push targets".into(),
+                command: String::new(),
+                source,
+            })
+        })
+        .collect()
 }
 
 fn parse_bookmarks(output: &str) -> Result<Vec<Bookmark>, JjError> {
@@ -642,6 +698,59 @@ mod tests {
     }
 
     // -- Integration tests with mock runner --
+
+    #[tokio::test]
+    async fn push_states_skip_only_normal_tracked_matching_targets() {
+        let refs = serde_json::json!([
+            {"name":"synced","target":["a"]},
+            {"name":"synced","remote":"origin","target":["a"],"tracking_target":["a"]},
+            {"name":"changed","target":["b"]},
+            {"name":"changed","remote":"origin","target":["old"],"tracking_target":["old"]},
+            {"name":"untracked","target":["a"]},
+            {"name":"untracked","remote":"origin","target":["a"]},
+            {"name":"local-conflict","target":["a",null]},
+            {"name":"local-conflict","remote":"origin","target":["a"],"tracking_target":["a"]},
+            {"name":"remote-conflict","target":["a"]},
+            {"name":"remote-conflict","remote":"origin","target":["a",null],"tracking_target":["a"]},
+            {"name":"other-remote","target":["a"]},
+            {"name":"other-remote","remote":"git","target":["a"],"tracking_target":["a"]},
+            {"name":"remote-only","remote":"origin","target":["a"],"tracking_target":["a"]},
+        ]);
+        let input = refs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let jj = Jj::new(MockJjRunner {
+            handler: |args: &[&str]| {
+                assert_eq!(
+                    args,
+                    [
+                        "bookmark",
+                        "list",
+                        "--all-remotes",
+                        "-T",
+                        BOOKMARK_REF_TEMPLATE
+                    ]
+                );
+                Ok(input.clone())
+            },
+        });
+        let states = jj.get_bookmark_push_states("origin").await.unwrap();
+        assert!(states["synced"].is_synced());
+        for name in [
+            "changed",
+            "untracked",
+            "local-conflict",
+            "remote-conflict",
+            "other-remote",
+            "remote-only",
+        ] {
+            assert!(!states[name].is_synced(), "must not skip {name}");
+        }
+    }
 
     #[tokio::test]
     async fn push_bookmarks_uses_one_command_with_explicit_names() {
