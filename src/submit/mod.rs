@@ -3,6 +3,7 @@
 //! Takes a change graph and forge implementation and submits bookmarks as
 //! stacked pull requests, updating existing PRs idempotently.
 
+mod progress;
 mod trailers;
 
 use std::collections::HashMap;
@@ -14,6 +15,7 @@ use futures::StreamExt;
 use miette::Diagnostic;
 use thiserror::Error;
 
+use self::progress::ProgressOutput;
 use crate::cli::submit::NativeStacks;
 use crate::cli::submit::PrMode;
 use crate::cli::submit::SyncPrContent;
@@ -831,7 +833,7 @@ async fn roll_back_unpushed_bookmarks<R: JjRunner>(
         pb.set_message("Deleting unpushed bookmarks...");
         if jj.delete_bookmarks(names).await.is_ok() {
             for name in names {
-                pb.println(format!(
+                pb.print_line(format!(
                     "  Deleted bookmark {name} — created in this run, never pushed."
                 ));
             }
@@ -843,10 +845,10 @@ async fn roll_back_unpushed_bookmarks<R: JjRunner>(
     for name in names {
         pb.set_message(format!("Deleting bookmark: {name}"));
         match jj.delete_bookmarks(&[name]).await {
-            Ok(()) => pb.println(format!(
+            Ok(()) => pb.print_line(format!(
                 "  Deleted bookmark {name} — created in this run, never pushed."
             )),
-            Err(e) => pb.println(format!(
+            Err(e) => pb.print_line(format!(
                 "  Warning: could not delete bookmark {name}, created in this run and never \
                  pushed: {e}"
             )),
@@ -1078,7 +1080,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             } else {
                 "Created"
             };
-            pb.println(format!("  {action} PR #{}: {}", pr.number, pr.html_url));
+            pb.print_line(format!("  {action} PR #{}: {}", pr.number, pr.html_url));
             stack_entries.push(StackEntry {
                 bookmark_name: bp.bookmark_name.clone(),
                 pr_url: pr.html_url.clone(),
@@ -1132,7 +1134,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                 // comment self-heals on the next successful run, while a
                 // skipped update would leave *stale* stack info standing.
                 (NativeStacks::Auto, Err(SubmitError::StackReconcileFailed { source })) => {
-                    pb.println(format!(
+                    pb.print_line(format!(
                         "  Warning: could not reconcile the server-side stack: {source}. Stack \
                          comments and body fences are still updated this run; re-running `stakk \
                          submit` retries the reconciliation."
@@ -1232,7 +1234,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             }
         }
         if cleaned > 0 {
-            pb.println(format!("  Removed stale stack info from {cleaned} PR(s)."));
+            pb.print_line(format!("  Removed stale stack info from {cleaned} PR(s)."));
         }
     } else if stack_entries.len() > 1 {
         pb.set_message("Updating stack comments...");
@@ -1312,7 +1314,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                                     let stripped = strip_stack_from_body(body);
                                     if let Err(e) = forge.update_pr_body(pr_number, &stripped).await
                                     {
-                                        pb.println(format!(
+                                        pb.print_line(format!(
                                             "  Warning: failed to strip stack from PR \
                                              #{pr_number} body during migration: {e}"
                                         ));
@@ -1327,7 +1329,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                 for result in comment_results {
                     result?;
                 }
-                pb.println(format!(
+                pb.print_line(format!(
                     "  Stack comment updated on {} PR(s).",
                     stack_entries.len()
                 ));
@@ -1372,7 +1374,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                                     if let Some(old) = find_stack_comment(&comments)
                                         && let Err(e) = forge.delete_comment(old.id).await
                                     {
-                                        pb.println(format!(
+                                        pb.print_line(format!(
                                             "  Warning: failed to delete old stack comment on PR \
                                              #{pr_number} during migration: {e}"
                                         ));
@@ -1386,7 +1388,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                 for result in body_results {
                     result?;
                 }
-                pb.println(format!(
+                pb.print_line(format!(
                     "  Stack section updated in {} PR bodies.",
                     stack_entries.len()
                 ));
@@ -1486,14 +1488,14 @@ async fn reconcile_native_stack<F: Forge>(
     match stacks.as_slice() {
         [] => {
             let created = forge.create_stack(desired).await.map_err(wrap_stack_err)?;
-            pb.println(format!(
+            pb.print_line(format!(
                 "  Created server-side stack #{} ({} PRs).",
                 created.number,
                 desired.len()
             ));
         }
         [stack] if stack.open_pr_numbers == desired => {
-            pb.println(format!(
+            pb.print_line(format!(
                 "  Server-side stack #{} is up to date.",
                 stack.number
             ));
@@ -1507,7 +1509,7 @@ async fn reconcile_native_stack<F: Forge>(
         // safe to no-op: a slice higher up means the bottom submitted PR was
         // retargeted past open stack members and the chain is broken.
         [stack] if stack.open_pr_numbers.starts_with(desired) => {
-            pb.println(format!(
+            pb.print_line(format!(
                 "  Server-side stack #{} already contains the submission; {} PR(s) above it keep \
                  their stack membership.",
                 stack.number,
@@ -1520,7 +1522,7 @@ async fn reconcile_native_stack<F: Forge>(
             let suffix = &desired[stack.open_pr_numbers.len()..];
             match forge.add_to_stack(stack.number, suffix).await {
                 Ok(_) => {
-                    pb.println(format!(
+                    pb.print_line(format!(
                         "  Added {} PR(s) to server-side stack #{}.",
                         suffix.len(),
                         stack.number
@@ -1532,7 +1534,7 @@ async fn reconcile_native_stack<F: Forge>(
                 Err(ForgeError::StackConflict { .. }) => {
                     forge.unstack(stack.number).await.map_err(wrap_stack_err)?;
                     let created = forge.create_stack(desired).await.map_err(wrap_stack_err)?;
-                    pb.println(format!(
+                    pb.print_line(format!(
                         "  Recreated server-side stack #{} ({} PRs).",
                         created.number,
                         desired.len()
@@ -1556,7 +1558,7 @@ async fn reconcile_native_stack<F: Forge>(
                 result.map_err(wrap_stack_err)?;
             }
             let created = forge.create_stack(desired).await.map_err(wrap_stack_err)?;
-            pb.println(format!(
+            pb.print_line(format!(
                 "  Recreated server-side stack #{} ({} PRs).",
                 created.number,
                 desired.len()
@@ -1605,7 +1607,7 @@ async fn dissolve_stacks_holding<F: Forge>(
             // The feature is not offered here, so nothing can be standing.
             Err(ForgeError::StacksUnavailable { .. }) => return,
             Err(e) => {
-                pb.println(format!(
+                pb.print_line(format!(
                     "  Warning: could not check for server-side stacks to dissolve: {e}. \
                      Re-running `stakk submit` retries."
                 ));
@@ -1624,10 +1626,10 @@ async fn dissolve_stacks_holding<F: Forge>(
     for (stack, result) in stacks.iter().zip(results) {
         match result {
             Ok(()) => {
-                pb.println(describe(stack.number));
+                pb.print_line(describe(stack.number));
             }
             Err(e) => {
-                pb.println(format!(
+                pb.print_line(format!(
                     "  Warning: failed to dissolve server-side stack #{}: {e}. Re-running `stakk \
                      submit` retries.",
                     stack.number
@@ -1662,7 +1664,7 @@ fn warn_evicted(evicted: &[u64], pb: &indicatif::ProgressBar) {
         .map(|n| format!("#{n}"))
         .collect::<Vec<_>>()
         .join(", ");
-    pb.println(format!(
+    pb.print_line(format!(
         "  Warning: {list} left the dissolved stack(s) and are no longer natively stacked."
     ));
 }
@@ -1688,7 +1690,7 @@ async fn cleanup_stack_artifacts<F: Forge>(
     if let Some(old) = find_stack_comment(&comments) {
         found = true;
         if let Err(e) = forge.delete_comment(old.id).await {
-            pb.println(format!(
+            pb.print_line(format!(
                 "  Warning: failed to clean up old stack comment on PR #{pr_number}: {e}"
             ));
         }
@@ -1699,7 +1701,7 @@ async fn cleanup_stack_artifacts<F: Forge>(
         found = true;
         let stripped = strip_stack_from_body(existing_body);
         if let Err(e) = forge.update_pr_body(pr_number, &stripped).await {
-            pb.println(format!(
+            pb.print_line(format!(
                 "  Warning: failed to strip stack from PR #{pr_number} body: {e}"
             ));
         }
