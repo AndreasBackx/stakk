@@ -86,7 +86,7 @@ pub(crate) const COMMIT_ID_TEMPLATE: &str = r#"json(commit_id) ++ "\n""#;
 // bookmarks + shortest unique change ID prefix.
 const LOG_TEMPLATE: &str = r#""{\"commit\":" ++ json(self) ++ ",\"local_bookmarks\":" ++ json(local_bookmarks) ++ ",\"remote_bookmarks\":" ++ json(remote_bookmarks) ++ ",\"immutable\":" ++ immutable ++ ",\"short_change_id\":\"" ++ change_id.shortest() ++ "\"}\n""#;
 
-const FILES_TEMPLATE: &str = r#""{\"commit_id\":" ++ json(commit_id) ++ ",\"files\":" ++ json(diff.files().map(|f| f.display_diff_path())) ++ "}\n""#;
+const FILES_TEMPLATE: &str = r#""{\"commit_id\":" ++ json(commit_id) ++ ",\"files\":" ++ json(diff.files().map(|f| f.path().display())) ++ "}\n""#;
 
 #[derive(Deserialize)]
 struct CommitFiles {
@@ -192,33 +192,55 @@ impl<R: JjRunner> Jj<R> {
         Ok(states)
     }
 
-    /// Get log entries for a revision range, paginated.
-    pub async fn get_branch_changes_paginated(
+    /// Load combined ancestry in bounded pages, indexed by commit ID. Call
+    /// after bookmark discovery has snapshotted working-copy edits.
+    pub async fn get_graph_changes(
         &self,
-        trunk: &str,
-        to: &str,
-        last_seen: Option<&str>,
-    ) -> Result<Vec<LogEntry>, JjError> {
-        let revset = match last_seen {
-            Some(last) => format!("({trunk}..{to}) ~ {last}::"),
-            None => format!("{trunk}..{to}"),
-        };
-
-        self.run_parsed(
-            &[
-                "log",
-                "-r",
-                &revset,
-                "--no-graph",
-                "--limit",
-                "100",
-                "--ignore-working-copy",
-                "-T",
-                LOG_TEMPLATE,
-            ],
-            parse_log_entries,
-        )
-        .await
+        commit_ids: &[String],
+    ) -> Result<HashMap<String, LogEntry>, JjError> {
+        let mut changes = HashMap::new();
+        // Bound command-line size as well as each response. Shared ancestry
+        // within a batch is emitted only once by jj's revset union.
+        for batch in commit_ids.chunks(100) {
+            let range = format!("trunk()..({})", batch.join(" | "));
+            let mut offset = 0;
+            loop {
+                // Timestamp-ranked set differences work across independent
+                // branches. Excluding last_seen:: would repeat other branches
+                // already returned on a previous page.
+                let end = offset + 100;
+                let revset = if offset == 0 {
+                    format!("latest(({range}), {end})")
+                } else {
+                    format!("latest(({range}), {end}) ~ latest(({range}), {offset})")
+                };
+                let page = self
+                    .run_parsed(
+                        &[
+                            "log",
+                            "-r",
+                            &revset,
+                            "--no-graph",
+                            "--limit",
+                            "100",
+                            "--ignore-working-copy",
+                            "-T",
+                            LOG_TEMPLATE,
+                        ],
+                        parse_log_entries,
+                    )
+                    .await?;
+                let len = page.len();
+                for change in page {
+                    changes.insert(change.commit_id.clone(), change);
+                }
+                if len < 100 {
+                    break;
+                }
+                offset += 100;
+            }
+        }
+        Ok(changes)
     }
 
     /// List git remotes.
@@ -1083,44 +1105,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_branch_changes_paginated_integration() {
+    async fn graph_changes_batch_starting_points() {
         let runner = MockJjRunner {
             handler: |args: &[&str]| {
                 assert_eq!(args[0], "log");
                 assert!(args.contains(&"--ignore-working-copy"));
-                // Check the revset is constructed correctly
-                let revset = args[2];
-                assert!(revset.contains(".."));
+                assert_eq!(args[2], "latest((trunk()..(c1 | c2)), 100)");
                 Ok(r#"{"commit":{"commit_id":"c1","parents":["c0"],"change_id":"ch1","description":"change 1","author":{"name":"A","email":"a@b.c","timestamp":"T"},"committer":{"name":"A","email":"a@b.c","timestamp":"T"}},"local_bookmarks":[],"remote_bookmarks":[],"immutable":false,"short_change_id":"ch1"}"#.to_string())
             },
         };
         let jj = Jj::new(runner);
         let entries = jj
-            .get_branch_changes_paginated("main", "feature", None)
+            .get_graph_changes(&["c1".into(), "c2".into()])
             .await
             .unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].commit_id, "c1");
+        assert_eq!(entries["c1"].commit_id, "c1");
     }
 
     #[tokio::test]
-    async fn get_branch_changes_with_last_seen() {
+    async fn empty_graph_does_not_query_ancestry() {
         let runner = MockJjRunner {
-            handler: |args: &[&str]| {
-                let revset = args[2];
-                assert!(
-                    revset.contains("~ prev::"),
-                    "expected last_seen exclusion in revset: {revset}"
-                );
-                Ok(String::new())
-            },
+            handler: |_: &[&str]| panic!("empty graph must not query ancestry"),
         };
         let jj = Jj::new(runner);
-        let entries = jj
-            .get_branch_changes_paginated("main", "feature", Some("prev"))
-            .await
-            .unwrap();
+        let entries = jj.get_graph_changes(&[]).await.unwrap();
         assert!(entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ancestry_batches_bound_command_line_size() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let calls = AtomicUsize::new(0);
+        let jj = Jj::new(MockJjRunner {
+            handler: |args: &[&str]| {
+                let batch = calls.fetch_add(1, Ordering::SeqCst);
+                let ids = (batch * 100..((batch + 1) * 100).min(201))
+                    .map(|i| format!("c{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                assert_eq!(args[2], format!("latest((trunk()..({ids})), 100)"));
+                assert!(args.contains(&"--ignore-working-copy"));
+                Ok(String::new())
+            },
+        });
+        let ids = (0..201).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        assert!(jj.get_graph_changes(&ids).await.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn ancestry_pagination_handles_exact_page_boundaries() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        for count in [100, 101, 200] {
+            let calls = AtomicUsize::new(0);
+            let jj = Jj::new(MockJjRunner {
+                handler: |args: &[&str]| {
+                    let offset = calls.fetch_add(1, Ordering::SeqCst) * 100;
+                    let end = offset + 100;
+                    let expected = if offset == 0 {
+                        format!("latest((trunk()..(left | right)), {end})")
+                    } else {
+                        format!(
+                            "latest((trunk()..(left | right)), {end}) ~ latest((trunk()..(left | \
+                             right)), {offset})"
+                        )
+                    };
+                    assert_eq!(args[2], expected);
+                    Ok((offset..end.min(count))
+                        .map(|i| {
+                            serde_json::json!({
+                                "commit": {
+                                    "commit_id": format!("c{i}"), "parents": [],
+                                    "change_id": format!("ch{i}"), "description": "",
+                                    "author": {"name": "T", "email": "t@t.t", "timestamp": "T"},
+                                    "committer": {"name": "T", "email": "t@t.t", "timestamp": "T"}
+                                },
+                                "local_bookmarks": [], "remote_bookmarks": [],
+                                "immutable": false, "short_change_id": format!("ch{i}")
+                            })
+                            .to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                },
+            });
+            let changes = jj
+                .get_graph_changes(&["left".into(), "right".into()])
+                .await
+                .unwrap();
+            assert_eq!(changes.len(), count);
+            assert_eq!(calls.load(Ordering::SeqCst), count / 100 + 1);
+        }
     }
 
     #[tokio::test]
