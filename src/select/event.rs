@@ -12,6 +12,10 @@ pub enum Action {
     Up,
     /// Move selection down (↓/j — vertical navigation on Screen 2).
     Down,
+    /// Move selection up by one visible page (bookmark assignment screen).
+    PageUp,
+    /// Move selection down by one visible page (bookmark assignment screen).
+    PageDown,
     /// Move selection left (←/h — horizontal navigation on Screen 1).
     Left,
     /// Move selection right (→/l — horizontal navigation on Screen 1).
@@ -69,6 +73,8 @@ fn map_key(code: KeyCode, modifiers: KeyModifiers) -> Action {
     match code {
         KeyCode::Up | KeyCode::Char('k') => Action::Up,
         KeyCode::Down | KeyCode::Char('j') => Action::Down,
+        KeyCode::PageUp => Action::PageUp,
+        KeyCode::PageDown => Action::PageDown,
         KeyCode::Left | KeyCode::Char('h') => Action::Left,
         KeyCode::Right | KeyCode::Char('l') => Action::Right,
         KeyCode::Enter => Action::Select,
@@ -139,6 +145,12 @@ mod tests {
     }
 
     #[test]
+    fn page_keys_are_navigation_actions() {
+        assert_eq!(map_event(&key_event(KeyCode::PageUp)), Action::PageUp);
+        assert_eq!(map_event(&key_event(KeyCode::PageDown)), Action::PageDown);
+    }
+
+    #[test]
     fn vim_keys() {
         assert_eq!(map_event(&key_event(KeyCode::Char('k'))), Action::Up);
         assert_eq!(map_event(&key_event(KeyCode::Char('j'))), Action::Down);
@@ -204,6 +216,12 @@ mod tests {
             map_event_editing(&key_event(KeyCode::Backspace)),
             Some(EditAction::Backspace)
         );
+    }
+
+    #[test]
+    fn edit_mode_ignores_page_keys() {
+        assert_eq!(map_event_editing(&key_event(KeyCode::PageUp)), None);
+        assert_eq!(map_event_editing(&key_event(KeyCode::PageDown)), None);
     }
 
     #[test]

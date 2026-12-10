@@ -253,6 +253,8 @@ fn run_event_loop(
             spinner_tick = spinner_tick.wrapping_add(1);
         }
 
+        // Use the actual rendered content height for page navigation.
+        let mut content_height = 0;
         // Draw.
         terminal.draw(|frame| {
             let area = frame.area();
@@ -265,6 +267,7 @@ fn run_event_loop(
                 Constraint::Length(1), // Help
             ])
             .split(area);
+            content_height = usize::from(chunks[2].height);
 
             match screen {
                 Screen::GraphView => {
@@ -353,6 +356,8 @@ fn run_event_loop(
                         return Err(Interrupted);
                     }
                     Action::Toggle
+                    | Action::PageUp
+                    | Action::PageDown
                     | Action::ReverseToggle
                     | Action::EnterEdit
                     | Action::Vary
@@ -404,6 +409,20 @@ fn run_event_loop(
                     Action::Down => {
                         if let Some(state) = bookmark_state {
                             state.cursor_down();
+                        }
+                    }
+                    Action::PageUp => {
+                        if let Some(state) = bookmark_state {
+                            state.page_up(content_height);
+                            bookmark_scroll_offset =
+                                bookmark_scroll_offset.saturating_sub(content_height);
+                        }
+                    }
+                    Action::PageDown => {
+                        if let Some(state) = bookmark_state {
+                            state.page_down(content_height);
+                            bookmark_scroll_offset =
+                                bookmark_scroll_offset.saturating_add(content_height);
                         }
                     }
                     Action::Toggle | Action::ReverseToggle => {
