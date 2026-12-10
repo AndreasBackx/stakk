@@ -268,13 +268,18 @@ impl<R: JjRunner> Jj<R> {
         Ok(())
     }
 
-    /// Delete a local bookmark.
+    /// Delete local bookmarks in one repository operation.
     ///
     /// For a bookmark that was never pushed this is purely local. A bookmark
     /// with a tracked remote counterpart would have its deletion propagated
     /// on the next push, so callers pass only never-pushed names.
-    pub async fn delete_bookmark(&self, name: &str) -> Result<(), JjError> {
-        self.runner.run_jj(&["bookmark", "delete", name]).await?;
+    pub async fn delete_bookmarks(&self, names: &[&str]) -> Result<(), JjError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["bookmark", "delete", "--"];
+        args.extend_from_slice(names);
+        self.runner.run_jj(&args).await?;
         Ok(())
     }
 
@@ -697,6 +702,25 @@ mod tests {
     }
 
     // -- Integration tests with mock runner --
+
+    #[tokio::test]
+    async fn delete_bookmarks_uses_one_command_and_separates_names_from_options() {
+        let jj = Jj::new(MockJjRunner {
+            handler: |args: &[&str]| {
+                assert_eq!(args, ["bookmark", "delete", "--", "feat-a", "feat-b"]);
+                Ok(String::new())
+            },
+        });
+        jj.delete_bookmarks(&["feat-a", "feat-b"]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_bookmarks_empty_batch_does_not_run_jj() {
+        let jj = Jj::new(MockJjRunner {
+            handler: |_: &[&str]| panic!("empty batch must not run jj"),
+        });
+        jj.delete_bookmarks(&[]).await.unwrap();
+    }
 
     #[tokio::test]
     async fn parse_error_includes_the_command_that_produced_the_output() {
