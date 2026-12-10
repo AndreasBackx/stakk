@@ -37,6 +37,8 @@ Independent forge operations run concurrently, with at most eight per phase.
 Each phase waits for every operation to finish before reporting an error;
 a failed submission can therefore have completed some of its writes.
 Re-run the submission to converge on the requested state.
+Distinct native stacks are dissolved concurrently,
+but all required dissolutions finish before retargeting PRs or creating a replacement stack.
 
 ## Debugging jj parse errors
 
