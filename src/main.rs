@@ -327,7 +327,7 @@ async fn run_submission<F: Forge>(
     let pb = indicatif::ProgressBar::new_spinner();
     pb.enable_steady_tick(std::time::Duration::from_millis(120));
     pb.set_message("Checking for existing pull requests...");
-    let plan = submit::create_submission_plan(
+    let mut plan = submit::create_submission_plan(
         &analysis,
         bookmark_creations,
         &forge,
@@ -337,6 +337,7 @@ async fn run_submission<F: Forge>(
         args.trailers,
     )
     .await?;
+    submit::refresh_push_requirements(&mut plan, &jj).await?;
 
     pb.finish_and_clear();
 

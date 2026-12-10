@@ -52,6 +52,10 @@ Rollback deletes bookmarks known to be unpushed in one jj command,
 falling back to individual deletion attempts if that command fails.
 
 Stacks whose PRs are all new publish their bookmarks in one `jj git push` before PR creation.
+Planning and execution each read local and recorded remote targets in one jj query.
+Normal tracked bookmarks with equal targets are skipped, using the same recorded view as jj's no-op push decision;
+this is not a fetch or a promise that nobody changed the remote independently.
+Missing, untracked, or conflicted targets still go through push validation.
 Stacks containing existing PRs keep trunk-to-tip push/base-update ordering to avoid transient empty diffs.
 If a batch push fails, its local bookmarks are retained because some remote branches may already have changed;
 the diagnostic code is `stakk::submit::batch_push_failed`.
