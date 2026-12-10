@@ -998,9 +998,8 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                 })?;
         }
 
-        // Process each bookmark trunk-to-leaf: push, update base, create PR.
-        // Each bookmark must be fully processed before the next is pushed to
-        // prevent transient empty diffs that trigger GitHub auto-close (#35).
+        // Preserve trunk-to-leaf push/base-update ordering for existing PRs
+        // to prevent transient empty diffs that trigger auto-close (#35).
         for bp in &plan.bookmark_plans {
             if bp.needs_push && !batch_push {
                 pb.set_message(format!("Pushing bookmark: {}", bp.bookmark_name));
@@ -1024,21 +1023,26 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                         SubmitError::base_update_failed(bp.bookmark_name.clone(), source)
                     })?;
             }
+        }
 
-            // Body syncs happen in one pass after the placement resolves, not
-            // here: the interleaving rule (#35) covers pushes and base updates
-            // only, and a body-resolved placement folds the sync into its own
-            // body write below.
-
-            let pr = if let Some(existing) = &bp.existing_pr {
-                pb.print_line(format!(
-                    "  Existing PR #{}: {}",
-                    existing.number, existing.html_url,
-                ));
-                existing.clone()
+        // Every head and base branch is published before any new PR is
+        // created. Title writes share this phase's concurrency bound.
+        pb.set_message("Creating PRs and syncing titles...");
+        let pr_results = collect_forge_results(plan.bookmark_plans.iter().map(|bp| async move {
+            if let Some(existing) = &bp.existing_pr {
+                if bp.needs_title_sync {
+                    forge
+                        .update_pr_title(existing.number, &bp.title)
+                        .await
+                        .map_err(|source| SubmitError::TitleSyncFailed {
+                            pr_number: existing.number,
+                            bookmark: bp.bookmark_name.clone(),
+                            source,
+                        })?;
+                }
+                Ok(existing.clone())
             } else {
-                pb.set_message(format!("Creating PR: {}", bp.title));
-                let pr = forge
+                forge
                     .create_pr(CreatePrParams {
                         title: bp.title.clone(),
                         head: bp.bookmark_name.clone(),
@@ -1050,11 +1054,20 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                     .map_err(|source| SubmitError::PrCreateFailed {
                         bookmark: bp.bookmark_name.clone(),
                         source,
-                    })?;
-                pb.print_line(format!("  Created PR #{}: {}", pr.number, pr.html_url));
-                pr
-            };
+                    })
+            }
+        }))
+        .await;
 
+        // Completion order must not change stack order or its template data.
+        for (bp, result) in plan.bookmark_plans.iter().zip(pr_results) {
+            let pr = result?;
+            let action = if bp.existing_pr.is_some() {
+                "Existing"
+            } else {
+                "Created"
+            };
+            pb.print_line(format!("  {action} PR #{}: {}", pr.number, pr.html_url));
             stack_entries.push(StackEntry {
                 bookmark_name: bp.bookmark_name.clone(),
                 pr_url: pr.html_url.clone(),
@@ -1062,26 +1075,6 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             });
         }
 
-        let title_futures = plan.bookmark_plans.iter().filter_map(|bp| {
-            if !bp.needs_title_sync {
-                return None;
-            }
-            let pr = bp.existing_pr.as_ref()?;
-            Some(async move {
-                forge
-                    .update_pr_title(pr.number, &bp.title)
-                    .await
-                    .map_err(|source| SubmitError::TitleSyncFailed {
-                        pr_number: pr.number,
-                        bookmark: bp.bookmark_name.clone(),
-                        source,
-                    })
-            })
-        });
-        pb.set_message("Syncing PR titles...");
-        for result in collect_forge_results(title_futures).await {
-            result?;
-        }
         Ok(())
     }
     .await;
@@ -1793,6 +1786,67 @@ mod tests {
     // -- Test helpers --
 
     #[tokio::test]
+    async fn pr_creation_is_concurrent_but_stack_order_is_preserved() {
+        let plan = two_new_bookmarks_plan();
+        let (runner, _) = MockJjRunner::new();
+        let mut forge = MockForge::new();
+        forge.create_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        forge.create_yields.insert("feat-a".into(), 3);
+        let result = execute_submission_plan(
+            &plan,
+            &Jj::new(runner),
+            &forge,
+            &test_comment_env(),
+            StackPlacement::Ignore,
+            NativeStacks::On,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result
+                .stack_entries
+                .iter()
+                .map(|entry| (entry.bookmark_name.as_str(), entry.pr_number))
+                .collect::<Vec<_>>(),
+            vec![("feat-a", 101), ("feat-b", 100)]
+        );
+        assert_eq!(*forge.created_stacks.lock().unwrap(), vec![vec![101, 100]]);
+    }
+
+    #[tokio::test]
+    async fn pr_creation_failure_drains_other_requests_without_reconciling() {
+        let plan = two_new_bookmarks_plan();
+        let ops: OpLog = Arc::new(Mutex::new(Vec::new()));
+        let (runner, _) = MockJjRunner::new_with_ops(Arc::clone(&ops));
+        let mut forge = MockForge::new();
+        forge.create_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        forge.create_pr_error = Some("boom".into());
+        forge.fail_create_head = Some("feat-a".into());
+        let result = execute_submission_plan(
+            &plan,
+            &Jj::new(runner),
+            &forge,
+            &test_comment_env(),
+            StackPlacement::Ignore,
+            NativeStacks::On,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(SubmitError::PrCreateFailed { bookmark, .. }) if bookmark == "feat-a")
+        );
+        let created = forge.created_prs.lock().unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].head, "feat-b");
+        assert!(forge.created_stacks.lock().unwrap().is_empty());
+        assert!(
+            !ops.lock()
+                .unwrap()
+                .iter()
+                .any(|op| matches!(op, Op::DeleteBookmark(_)))
+        );
+    }
+
+    #[tokio::test]
     async fn titles_sync_concurrently_after_all_pushes_and_drain_on_failure() {
         for fail in [false, true] {
             let ops: OpLog = Arc::new(Mutex::new(Vec::new()));
@@ -2012,6 +2066,9 @@ mod tests {
         /// When set, every `create_pr` fails with a generic `Api` error
         /// carrying this message.
         create_pr_error: Option<String>,
+        fail_create_head: Option<String>,
+        create_barrier: Option<Arc<tokio::sync::Barrier>>,
+        create_yields: HashMap<String, usize>,
         /// PR numbers `get_stacks_for_pr` was called for.
         stack_lookups: Mutex<Vec<u64>>,
         created_stacks: Mutex<Vec<Vec<u64>>>,
@@ -2044,6 +2101,9 @@ mod tests {
                 stacks_api_error: false,
                 add_conflicts: false,
                 create_pr_error: None,
+                fail_create_head: None,
+                create_barrier: None,
+                create_yields: HashMap::new(),
                 stack_lookups: Mutex::new(Vec::new()),
                 created_stacks: Mutex::new(Vec::new()),
                 added_to_stacks: Mutex::new(Vec::new()),
@@ -2129,10 +2189,13 @@ mod tests {
             async move { Ok(result) }
         }
 
-        fn create_pr(
-            &self,
-            params: CreatePrParams,
-        ) -> impl std::future::Future<Output = Result<PullRequest, ForgeError>> + Send {
+        async fn create_pr(&self, params: CreatePrParams) -> Result<PullRequest, ForgeError> {
+            if let Some(barrier) = &self.create_barrier {
+                barrier.wait().await;
+            }
+            for _ in 0..self.create_yields.get(&params.head).copied().unwrap_or(0) {
+                tokio::task::yield_now().await;
+            }
             let mut counter = self.next_pr_number.lock().unwrap();
             let number = *counter;
             *counter += 1;
@@ -2146,7 +2209,12 @@ mod tests {
             if let Some(ops) = &self.ops {
                 ops.lock().unwrap().push(Op::CreatePr(params.head.clone()));
             }
-            let result = if let Some(message) = &self.create_pr_error {
+            if let Some(message) = &self.create_pr_error
+                && self
+                    .fail_create_head
+                    .as_ref()
+                    .is_none_or(|head| *head == params.head)
+            {
                 Err(ForgeError::Api {
                     message: message.clone(),
                     source: message.clone().into(),
@@ -2154,8 +2222,7 @@ mod tests {
             } else {
                 self.created_prs.lock().unwrap().push(params);
                 Ok(pr)
-            };
-            async move { result }
+            }
         }
 
         fn update_pr_base(
@@ -3598,6 +3665,7 @@ mod tests {
                 Op::Push("feat-a".to_string()),
                 Op::Push("feat-b".to_string()),
                 Op::CreatePr("feat-a".to_string()),
+                Op::CreatePr("feat-b".to_string()),
             ],
         );
     }
