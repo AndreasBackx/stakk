@@ -897,44 +897,46 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
     // reconcile re-creates the desired stack once the bases are right. PRs
     // created in this run cannot be in a stack yet, so only existing ones
     // are looked up.
-    let existing_prs: Vec<u64> = plan
-        .bookmark_plans
-        .iter()
-        .filter_map(|bp| bp.existing_pr.as_ref().map(|pr| pr.number))
-        .collect();
-    match native {
-        NativeStacks::Ignore => {}
-        NativeStacks::None => {
-            pb.set_message("Retiring server-side stacks...");
-            dissolve_stacks_holding(forge, &existing_prs, &existing_prs, &pb, |n| {
-                format!("  Retired server-side stack #{n}.")
-            })
-            .await;
-        }
-        NativeStacks::On | NativeStacks::Auto => {
-            let retargeted: Vec<u64> = plan
-                .bookmark_plans
-                .iter()
-                .filter(|bp| bp.needs_base_update)
-                .filter_map(|bp| bp.existing_pr.as_ref().map(|pr| pr.number))
-                .collect();
-            if !retargeted.is_empty() {
-                // A single PR is not re-registered as a stack afterwards, so
-                // then every open member of a dissolved stack loses native
-                // stacking, the submitted one included.
-                let restacked: &[u64] = if plan.bookmark_plans.len() < 2 {
-                    &[]
-                } else {
-                    &existing_prs
-                };
-                pb.set_message("Dissolving server-side stacks before retargeting...");
-                dissolve_stacks_holding(forge, &retargeted, restacked, &pb, |n| {
-                    format!("  Dissolved server-side stack #{n} so its PRs can be retargeted.")
+    let dissolve_native = async {
+        let existing_prs: Vec<u64> = plan
+            .bookmark_plans
+            .iter()
+            .filter_map(|bp| bp.existing_pr.as_ref().map(|pr| pr.number))
+            .collect();
+        match native {
+            NativeStacks::Ignore => {}
+            NativeStacks::None => {
+                pb.set_message("Retiring server-side stacks...");
+                dissolve_stacks_holding(forge, &existing_prs, &existing_prs, &pb, |n| {
+                    format!("  Retired server-side stack #{n}.")
                 })
                 .await;
             }
+            NativeStacks::On | NativeStacks::Auto => {
+                let retargeted: Vec<u64> = plan
+                    .bookmark_plans
+                    .iter()
+                    .filter(|bp| bp.needs_base_update)
+                    .filter_map(|bp| bp.existing_pr.as_ref().map(|pr| pr.number))
+                    .collect();
+                if !retargeted.is_empty() {
+                    // A single PR is not re-registered as a stack afterwards, so
+                    // then every open member of a dissolved stack loses native
+                    // stacking, the submitted one included.
+                    let restacked: &[u64] = if plan.bookmark_plans.len() < 2 {
+                        &[]
+                    } else {
+                        &existing_prs
+                    };
+                    pb.set_message("Dissolving server-side stacks before retargeting...");
+                    dissolve_stacks_holding(forge, &retargeted, restacked, &pb, |n| {
+                        format!("  Dissolved server-side stack #{n} so its PRs can be retargeted.")
+                    })
+                    .await;
+                }
+            }
         }
-    }
+    };
 
     // Bookmark creation and the push loop share one fallible scope so that
     // a failure anywhere in it rolls back the bookmarks this run created but
@@ -956,20 +958,23 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
     };
 
     let outcome: Result<(), SubmitError> = async {
-        // Create pending local bookmarks first — pushes below require them to
-        // exist. Creation is local-only, so the one-at-a-time interleaving
-        // rule (which concerns pushes and base updates, #35) does not apply
-        // here.
-        for creation in &plan.bookmark_creations {
-            pb.set_message(format!("Creating bookmark: {}", creation.bookmark_name));
-            jj.create_bookmark(&creation.bookmark_name, &creation.change_id)
-                .await
-                .map_err(|source| SubmitError::BookmarkCreateFailed {
-                    bookmark: creation.bookmark_name.clone(),
-                    source,
-                })?;
-            created.push(creation.bookmark_name.clone());
-        }
+        // Local creation and remote-stack preparation are independent. Drain
+        // both before pushing, even if creation fails and needs rollback.
+        let create_bookmarks = async {
+            for creation in &plan.bookmark_creations {
+                pb.set_message(format!("Creating bookmark: {}", creation.bookmark_name));
+                jj.create_bookmark(&creation.bookmark_name, &creation.change_id)
+                    .await
+                    .map_err(|source| SubmitError::BookmarkCreateFailed {
+                        bookmark: creation.bookmark_name.clone(),
+                        source,
+                    })?;
+                created.push(creation.bookmark_name.clone());
+            }
+            Ok::<(), SubmitError>(())
+        };
+        let (creation_result, ()) = tokio::join!(create_bookmarks, dissolve_native);
+        creation_result?;
 
         // Only brand-new PR stacks take the batch path. Existing PRs may need
         // push/base-update interleaving even when their planned bases match.
@@ -1786,6 +1791,54 @@ mod tests {
     // -- Test helpers --
 
     #[tokio::test]
+    async fn local_creation_overlaps_native_preparation_and_waits_on_failure() {
+        for fail in [false, true] {
+            let ops: OpLog = Arc::new(Mutex::new(Vec::new()));
+            let mut plan = two_new_bookmarks_plan();
+            plan.bookmark_plans[0].existing_pr = Some(make_pr(10, "feat-a", "old-base"));
+            plan.bookmark_plans[0].needs_create = false;
+            plan.bookmark_plans[0].needs_base_update = true;
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let (mut runner, _) = MockJjRunner::new_with_ops(Arc::clone(&ops));
+            runner.create_gate = Some(("feat-a".into(), Arc::clone(&barrier)));
+            runner.fail_create = fail.then(|| "feat-b".into());
+            let mut forge = MockForge::new().with_existing_stack(1, &[10]);
+            forge.unstack_barrier = Some(barrier);
+            let result = execute_submission_plan(
+                &plan,
+                &Jj::new(runner),
+                &forge,
+                &test_comment_env(),
+                StackPlacement::Ignore,
+                NativeStacks::On,
+            )
+            .await;
+            assert_eq!(*forge.unstacked.lock().unwrap(), vec![1]);
+            if fail {
+                assert!(
+                    matches!(result, Err(SubmitError::BookmarkCreateFailed { bookmark, .. }) if bookmark == "feat-b")
+                );
+                assert_eq!(
+                    *ops.lock().unwrap(),
+                    vec![
+                        Op::CreateBookmark("feat-a".into()),
+                        Op::CreateBookmark("feat-b".into()),
+                        Op::DeleteBookmark("feat-a".into())
+                    ]
+                );
+                assert!(forge.updated_bases.lock().unwrap().is_empty());
+                assert!(forge.created_prs.lock().unwrap().is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    *forge.updated_bases.lock().unwrap(),
+                    vec![(10, "main".into())]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pr_creation_is_concurrent_but_stack_order_is_preserved() {
         let plan = two_new_bookmarks_plan();
         let (runner, _) = MockJjRunner::new();
@@ -2432,6 +2485,8 @@ mod tests {
         fail_push: Option<String>,
         /// When set, every `jj bookmark delete` fails.
         fail_delete: bool,
+        create_gate: Option<(String, Arc<tokio::sync::Barrier>)>,
+        fail_create: Option<String>,
     }
 
     impl MockJjRunner {
@@ -2444,6 +2499,8 @@ mod tests {
                     local_bookmarks: Vec::new(),
                     fail_push: None,
                     fail_delete: false,
+                    create_gate: None,
+                    fail_create: None,
                 },
                 calls,
             )
@@ -2458,6 +2515,8 @@ mod tests {
                     local_bookmarks: Vec::new(),
                     fail_push: None,
                     fail_delete: false,
+                    create_gate: None,
+                    fail_create: None,
                 },
                 calls,
             )
@@ -2487,10 +2546,7 @@ mod tests {
     }
 
     impl crate::jj::runner::JjRunner for MockJjRunner {
-        fn run_jj(
-            &self,
-            args: &[&str],
-        ) -> impl std::future::Future<Output = Result<String, JjError>> + Send {
+        async fn run_jj(&self, args: &[&str]) -> Result<String, JjError> {
             let mut output = String::new();
             if args[0] == "bookmark" && args[1] == "list" {
                 for name in &self.local_bookmarks {
@@ -2499,13 +2555,20 @@ mod tests {
                     output.push_str("\"\n");
                 }
             }
-            if args[0] == "bookmark"
-                && args[1] == "create"
-                && let Some(ops) = &self.ops
-            {
-                ops.lock()
-                    .unwrap()
-                    .push(Op::CreateBookmark(args[2].to_string()));
+            if args[0] == "bookmark" && args[1] == "create" {
+                if let Some((name, barrier)) = &self.create_gate
+                    && name == args[2]
+                {
+                    barrier.wait().await;
+                }
+                if let Some(ops) = &self.ops {
+                    ops.lock()
+                        .unwrap()
+                        .push(Op::CreateBookmark(args[2].to_string()));
+                }
+                if self.fail_create.as_deref() == Some(args[2]) {
+                    return Err(jj_refusal("jj bookmark create"));
+                }
             }
             if args[0] == "bookmark" && args[1] == "delete" {
                 if let Some(ops) = &self.ops {
@@ -2516,7 +2579,7 @@ mod tests {
                     }
                 }
                 if self.fail_delete {
-                    return futures_ready(Err(jj_refusal("jj bookmark delete")));
+                    return Err(jj_refusal("jj bookmark delete"));
                 }
             }
             if args[0] == "git" && args[1] == "push" {
@@ -2542,17 +2605,11 @@ mod tests {
                     .iter()
                     .any(|bookmark| self.fail_push.as_ref() == Some(bookmark));
                 if refused {
-                    return futures_ready(Err(jj_refusal("jj git push")));
+                    return Err(jj_refusal("jj git push"));
                 }
             }
-            futures_ready(Ok(output))
+            Ok(output)
         }
-    }
-
-    /// An already-resolved future, so `run_jj` can return early from the
-    /// failure branches with the same future type as the success path.
-    fn futures_ready<T: Send>(value: T) -> std::future::Ready<T> {
-        std::future::ready(value)
     }
 
     // -----------------------------------------------------------------------
