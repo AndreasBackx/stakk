@@ -4,6 +4,7 @@
 //! stacked pull requests, updating existing PRs idempotently.
 
 mod progress;
+mod push;
 mod trailers;
 
 use std::collections::HashMap;
@@ -199,6 +200,22 @@ pub enum SubmitError {
         bookmarks: Vec<String>,
         #[source]
         source: JjError,
+    },
+
+    /// Do not cross a publication dependency until the forge observes it.
+    #[error("cannot safely publish the next group; preceding bookmarks are unconfirmed: {}", bookmarks.join(", "))]
+    #[diagnostic(
+        code(stakk::submit::publication_unconfirmed),
+        help(
+            "published bookmarks were retained. The forge has not confirmed their head/base \
+             targets, or the branches changed concurrently. Wait for the forge to catch up and \
+             re-run stakk"
+        )
+    )]
+    PublicationUnconfirmed {
+        bookmarks: Vec<String>,
+        #[source]
+        source: Option<ForgeError>,
     },
 
     /// Failed to update the base branch of an existing PR.
@@ -749,7 +766,7 @@ pub async fn create_submission_plan<F: Forge>(
 pub async fn refresh_push_requirements<R: JjRunner>(
     plan: &mut SubmissionPlan,
     jj: &Jj<R>,
-) -> Result<(), SubmitError> {
+) -> Result<HashMap<String, crate::jj::types::BookmarkPushState>, SubmitError> {
     let states = jj
         .get_bookmark_push_states(&plan.remote)
         .await
@@ -759,7 +776,7 @@ pub async fn refresh_push_requirements<R: JjRunner>(
             .get(&bp.bookmark_name)
             .is_some_and(crate::jj::types::BookmarkPushState::is_synced);
     }
-    Ok(())
+    Ok(states)
 }
 
 impl fmt::Display for SubmissionPlan {
@@ -886,7 +903,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
     pb.enable_steady_tick(std::time::Duration::from_millis(120));
     pb.phase(1, "Preparing bookmarks and native stacks...", None);
     let mut refreshed_plan = plan.clone();
-    refresh_push_requirements(&mut refreshed_plan, jj).await?;
+    let mut push_states = refresh_push_requirements(&mut refreshed_plan, jj).await?;
     let plan = &refreshed_plan;
 
     // Check every pending name against the repo before creating any of them.
@@ -942,9 +959,9 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
                     .filter_map(|bp| bp.existing_pr.as_ref().map(|pr| pr.number))
                     .collect();
                 if !retargeted.is_empty() {
-                    // A single PR is not re-registered as a stack afterwards, so
-                    // then every open member of a dissolved stack loses native
-                    // stacking, the submitted one included.
+                    // A single PR is not re-registered as a stack afterwards,
+                    // so then every open member of a dissolved stack loses
+                    // native stacking, the submitted one included.
                     let restacked: &[u64] = if plan.bookmark_plans.len() < 2 {
                         &[]
                     } else {
@@ -1026,61 +1043,135 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             ));
         }
 
-        // Only brand-new PR stacks take the batch path. Existing PRs may need
-        // push/base-update interleaving even when their planned bases match.
-        let batch_push = plan.bookmark_plans.len() > 1
-            && plan.bookmark_plans.iter().all(|bp| {
-                bp.needs_push
-                    && bp.needs_create
-                    && bp.existing_pr.is_none()
-                    && !bp.needs_base_update
-            });
-        if batch_push {
-            let names: Vec<&str> = plan
-                .bookmark_plans
+        let fresh = plan
+            .bookmark_plans
+            .iter()
+            .all(|bp| bp.needs_create && bp.existing_pr.is_none() && !bp.needs_base_update);
+        let can_group = plan
+            .bookmark_plans
+            .split(|bp| bp.needs_base_update)
+            .any(|run| run.iter().filter(|bp| bp.needs_push).count() > 1);
+        let mut open_prs = if !fresh && can_group {
+            pb.set_message("Checking open PR branch dependencies...");
+            match forge.get_open_pr_branches().await {
+                Ok(prs) => Some(prs),
+                Err(error) => {
+                    pb.print_line(format!(
+                        "  Could not check batch safety; keeping ordered pushes: {error}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut index = 0;
+        while index < plan.bookmark_plans.len() {
+            let bp = &plan.bookmark_plans[index];
+            if bp.needs_base_update {
+                // Retargets remain hard barriers: publish this head, update
+                // its base, then consider batching the following run.
+                if bp.needs_push {
+                    let names = [bp.bookmark_name.as_str()];
+                    push::publish(jj, &names, &plan.remote, &pb, &mut published_or_uncertain)
+                        .await?;
+                    if let Some(prs) = &mut open_prs {
+                        push::record_publication(&names, &mut push_states, prs);
+                    }
+                }
+                if let Some(pr) = &bp.existing_pr {
+                    pb.set_message(format!("Updating PR #{} base...", pr.number));
+                    forge
+                        .update_pr_base(pr.number, &bp.base)
+                        .await
+                        .map_err(|source| {
+                            SubmitError::base_update_failed(bp.bookmark_name.clone(), source)
+                        })?;
+                    pb.inc(1);
+                    if let Some(target) = push_states
+                        .get(&bp.base)
+                        .and_then(|state| state.remote_target.as_ref())
+                    {
+                        if let Some(snapshot) = open_prs
+                            .as_mut()
+                            .and_then(|prs| prs.iter_mut().find(|p| p.number == pr.number))
+                        {
+                            snapshot.base.clone_from(&bp.base);
+                            snapshot.base_commit.clone_from(target);
+                        }
+                    } else {
+                        open_prs = None;
+                    }
+                }
+                index += 1;
+                continue;
+            }
+            let end = plan.bookmark_plans[index..]
                 .iter()
-                .map(|bp| bp.bookmark_name.as_str())
+                .position(|bp| bp.needs_base_update)
+                .map_or(plan.bookmark_plans.len(), |offset| index + offset);
+            let run = &plan.bookmark_plans[index..end];
+            let changed: Vec<usize> = run
+                .iter()
+                .enumerate()
+                .filter_map(|(i, bp)| bp.needs_push.then_some(i))
                 .collect();
-            pb.set_message(format!("Pushing {} bookmarks...", names.len()));
-            // A nonzero exit is not proof that no remote ref changed. Never
-            // delete local names from an uncertain batch during rollback.
-            published_or_uncertain.extend(names.iter().map(|name| (*name).to_string()));
-            jj.push_bookmarks(&names, &plan.remote)
-                .await
-                .map_err(|source| SubmitError::BatchPushFailed {
-                    bookmarks: names.iter().map(|name| (*name).to_string()).collect(),
-                    source,
-                })?;
-            pb.inc(names.len() as u64);
-        }
-
-        // Preserve trunk-to-leaf push/base-update ordering for existing PRs
-        // to prevent transient empty diffs that trigger auto-close (#35).
-        for bp in &plan.bookmark_plans {
-            if bp.needs_push && !batch_push {
-                pb.set_message(format!("Pushing bookmark: {}", bp.bookmark_name));
-                jj.push_bookmark(&bp.bookmark_name, &plan.remote)
-                    .await
-                    .map_err(|source| SubmitError::PushFailed {
-                        bookmark: bp.bookmark_name.clone(),
-                        source,
+            let mut confirm_dependencies = false;
+            let waves = if fresh {
+                vec![changed]
+            } else if changed.len() > 1 {
+                pb.set_message(format!(
+                    "Checking batch safety for {} branches...",
+                    changed.len()
+                ));
+                let checked = if let Some(prs) = &open_prs {
+                    push::safe_waves(jj, run, &push_states, prs).await
+                } else {
+                    None
+                };
+                if let Some(waves) = checked {
+                    confirm_dependencies = true;
+                    waves
+                } else {
+                    pb.print_line(
+                        "  Keeping this group ordered: intermediate PR diff safety is uncertain.",
+                    );
+                    changed.into_iter().map(|i| vec![i]).collect()
+                }
+            } else {
+                changed.into_iter().map(|i| vec![i]).collect()
+            };
+            let wave_count = waves.len();
+            for (wave_index, wave) in waves.into_iter().enumerate() {
+                let names: Vec<&str> = wave
+                    .iter()
+                    .map(|&i| run[i].bookmark_name.as_str())
+                    .collect();
+                push::publish(jj, &names, &plan.remote, &pb, &mut published_or_uncertain).await?;
+                if let Some(prs) = &mut open_prs {
+                    push::record_publication(&names, &mut push_states, prs);
+                }
+                if confirm_dependencies
+                    && wave_index + 1 < wave_count
+                    && let Some(expected) = &open_prs
+                {
+                    pb.set_message("Checking that the forge observed the preceding push group...");
+                    let observed = forge.get_open_pr_branches().await.map_err(|source| {
+                        SubmitError::PublicationUnconfirmed {
+                            bookmarks: names.iter().map(|name| (*name).to_string()).collect(),
+                            source: Some(source),
+                        }
                     })?;
-                published_or_uncertain.insert(bp.bookmark_name.clone());
-                pb.inc(1);
+                    if !push::publication_observed(&names, expected, &observed) {
+                        return Err(SubmitError::PublicationUnconfirmed {
+                            bookmarks: names.iter().map(|name| (*name).to_string()).collect(),
+                            source: None,
+                        });
+                    }
+                }
             }
-
-            if bp.needs_base_update
-                && let Some(pr) = &bp.existing_pr
-            {
-                pb.set_message(format!("Updating PR #{} base...", pr.number));
-                forge
-                    .update_pr_base(pr.number, &bp.base)
-                    .await
-                    .map_err(|source| {
-                        SubmitError::base_update_failed(bp.bookmark_name.clone(), source)
-                    })?;
-                pb.inc(1);
-            }
+            index = end;
         }
 
         // Every head and base branch is published before any new PR is
@@ -1323,11 +1414,7 @@ pub async fn execute_submission_plan<R: JjRunner, F: Forge>(
             pb.print_line(format!("  Removed stale stack info from {cleaned} PR(s)."));
         }
     } else if stack_entries.len() > 1 {
-        pb.phase(
-            5,
-            "Updating stack overviews...",
-            Some(stack_entries.len()),
-        );
+        pb.phase(5, "Updating stack overviews...", Some(stack_entries.len()));
         let comment_data = StackCommentData {
             version: 0,
             stack: stack_entries.clone(),
@@ -1879,6 +1966,7 @@ mod tests {
     use super::*;
     use crate::forge::Comment;
     use crate::forge::ForgeError;
+    use crate::forge::PrBranchState;
     use crate::forge::comment::build_comment_env;
     use crate::graph::types::BranchStack;
     use crate::graph::types::SegmentCommit;
@@ -1899,6 +1987,180 @@ mod tests {
     }
 
     // -- Test helpers --
+
+    fn existing_publication_fixture(count: usize) -> (SubmissionPlan, MockJjRunner, MockForge) {
+        let mut plan = two_new_bookmarks_plan();
+        plan.bookmark_creations.clear();
+        plan.bookmark_plans = (0..count)
+            .map(|i| {
+                let mut bp = plan.bookmark_plans[0].clone();
+                bp.bookmark_name = format!("feat-{}", ["a", "b", "c"][i]);
+                bp.base = if i == 0 {
+                    "main".into()
+                } else {
+                    format!("feat-{}", ["a", "b", "c"][i - 1])
+                };
+                bp.existing_pr = Some(make_pr(10 + i as u64, &bp.bookmark_name, &bp.base));
+                bp.needs_create = false;
+                bp
+            })
+            .collect();
+        let (mut runner, pushes) = MockJjRunner::new();
+        let mut forge = MockForge::new();
+        forge.observed_pushes = Some(pushes);
+        let mut refs = vec![
+            serde_json::json!({"name":"main","remote":"origin","target":["main-old"],"tracking_target":["main-old"]}),
+        ];
+        for bp in &plan.bookmark_plans {
+            let old = format!("old-{}", bp.bookmark_name);
+            let new = format!("new-{}", bp.bookmark_name);
+            refs.push(serde_json::json!({"name":bp.bookmark_name,"target":[new]}));
+            refs.push(serde_json::json!({"name":bp.bookmark_name,"remote":"origin","target":[old],"tracking_target":[old]}));
+            forge.publication_prs.push(PrBranchState {
+                number: bp.existing_pr.as_ref().unwrap().number,
+                head: bp.bookmark_name.clone(),
+                head_commit: old,
+                head_in_repo: true,
+                base: bp.base.clone(),
+                base_commit: if bp.base == "main" {
+                    "main-old".into()
+                } else {
+                    format!("old-{}", bp.base)
+                },
+            });
+        }
+        runner.push_state_output = refs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        (plan, runner, forge)
+    }
+
+    #[tokio::test]
+    async fn existing_stacks_batch_safe_groups_without_crossing_retarget_barriers() {
+        for retarget in [false, true] {
+            let (mut plan, runner, mut forge) =
+                existing_publication_fixture(if retarget { 3 } else { 2 });
+            if retarget {
+                plan.bookmark_plans[0].needs_base_update = true;
+                plan.bookmark_plans[0]
+                    .existing_pr
+                    .as_mut()
+                    .unwrap()
+                    .base_ref = "old-base".into();
+                forge.publication_prs[0].base = "old-base".into();
+                forge.publication_prs[0].base_commit = "old-base-commit".into();
+            }
+            let batches = Arc::clone(&runner.push_batches);
+            execute_submission_plan(
+                &plan,
+                &Jj::new(runner),
+                &forge,
+                &test_comment_env(),
+                StackPlacement::Ignore,
+                NativeStacks::Ignore,
+            )
+            .await
+            .unwrap();
+            let expected = if retarget {
+                vec![vec!["feat-a"], vec!["feat-b", "feat-c"]]
+            } else {
+                vec![vec!["feat-a", "feat-b"]]
+            };
+            assert_eq!(*batches.lock().unwrap(), expected);
+            assert_eq!(
+                forge.updated_bases.lock().unwrap().len(),
+                usize::from(retarget)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_orders_dependency_waves_to_avoid_transient_empty_diffs() {
+        let (plan, mut runner, forge) = existing_publication_fixture(2);
+        runner
+            .empty_diffs
+            .insert(("new-feat-a".into(), "old-feat-b".into()));
+        let batches = Arc::clone(&runner.push_batches);
+        execute_submission_plan(
+            &plan,
+            &Jj::new(runner),
+            &forge,
+            &test_comment_env(),
+            StackPlacement::Ignore,
+            NativeStacks::Ignore,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *batches.lock().unwrap(),
+            vec![vec!["feat-b"], vec!["feat-a"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_forge_observation_stops_before_a_dependent_publication() {
+        let (plan, mut runner, mut forge) = existing_publication_fixture(2);
+        runner
+            .empty_diffs
+            .insert(("new-feat-a".into(), "old-feat-b".into()));
+        forge.observed_pushes = None;
+        let batches = Arc::clone(&runner.push_batches);
+        let result = execute_submission_plan(
+            &plan,
+            &Jj::new(runner),
+            &forge,
+            &test_comment_env(),
+            StackPlacement::Ignore,
+            NativeStacks::Ignore,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SubmitError::PublicationUnconfirmed { .. })
+        ));
+        assert_eq!(*batches.lock().unwrap(), vec![vec!["feat-b"]]);
+    }
+
+    #[tokio::test]
+    async fn failed_initial_safety_lookup_falls_back_but_failed_confirmation_stops() {
+        for fail_at in [0, 1] {
+            let (plan, mut runner, mut forge) = existing_publication_fixture(2);
+            forge.publication_error_at = Some(fail_at);
+            if fail_at == 1 {
+                runner
+                    .empty_diffs
+                    .insert(("new-feat-a".into(), "old-feat-b".into()));
+            }
+            let batches = Arc::clone(&runner.push_batches);
+            let result = execute_submission_plan(
+                &plan,
+                &Jj::new(runner),
+                &forge,
+                &test_comment_env(),
+                StackPlacement::Ignore,
+                NativeStacks::Ignore,
+            )
+            .await;
+            if fail_at == 0 {
+                result.unwrap();
+                assert_eq!(
+                    *batches.lock().unwrap(),
+                    vec![vec!["feat-a"], vec!["feat-b"]]
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(SubmitError::PublicationUnconfirmed {
+                        source: Some(_),
+                        ..
+                    })
+                ));
+                assert_eq!(*batches.lock().unwrap(), vec![vec!["feat-b"]]);
+            }
+        }
+    }
 
     fn synced_push_state_output() -> String {
         concat!(
@@ -2266,6 +2528,10 @@ mod tests {
 
     struct MockForge {
         existing_prs: HashMap<String, PullRequest>,
+        publication_prs: Vec<PrBranchState>,
+        observed_pushes: Option<PushLog>,
+        publication_error_at: Option<usize>,
+        publication_lookups: Mutex<usize>,
         created_prs: Mutex<Vec<CreatePrParams>>,
         created_comments: Mutex<Vec<(u64, String)>>,
         updated_comments: Mutex<Vec<(u64, String)>>,
@@ -2310,6 +2576,10 @@ mod tests {
         fn new() -> Self {
             Self {
                 existing_prs: HashMap::new(),
+                publication_prs: Vec::new(),
+                observed_pushes: None,
+                publication_error_at: None,
+                publication_lookups: Mutex::new(0),
                 created_prs: Mutex::new(Vec::new()),
                 created_comments: Mutex::new(Vec::new()),
                 updated_comments: Mutex::new(Vec::new()),
@@ -2407,6 +2677,47 @@ mod tests {
     }
 
     impl Forge for MockForge {
+        fn get_open_pr_branches(
+            &self,
+        ) -> impl std::future::Future<Output = Result<Vec<PrBranchState>, ForgeError>> {
+            let mut calls = self.publication_lookups.lock().unwrap();
+            let call = *calls;
+            *calls += 1;
+            if self.publication_error_at == Some(call) {
+                return std::future::ready(Err(ForgeError::Api {
+                    message: "branch lookup failed".into(),
+                    source: "branch lookup failed".into(),
+                }));
+            }
+            let mut prs = self.publication_prs.clone();
+            if let Some(pushes) = &self.observed_pushes {
+                let pushes = pushes.lock().unwrap();
+                for pr in &mut prs {
+                    if pr.head_in_repo && pushes.iter().any(|(name, _)| *name == pr.head) {
+                        pr.head_commit = format!("new-{}", pr.head);
+                    }
+                    if let Some((_, base)) = self
+                        .updated_bases
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(number, _)| *number == pr.number)
+                    {
+                        pr.base.clone_from(base);
+                        pr.base_commit = if base == "main" {
+                            "main-old".into()
+                        } else {
+                            format!("old-{base}")
+                        };
+                    }
+                    if pushes.iter().any(|(name, _)| *name == pr.base) {
+                        pr.base_commit = format!("new-{}", pr.base);
+                    }
+                }
+            }
+            std::future::ready(Ok(prs))
+        }
+
         fn find_pr_for_branch(
             &self,
             head: &str,
@@ -2651,6 +2962,8 @@ mod tests {
 
     struct MockJjRunner {
         push_calls: PushLog,
+        push_batches: Arc<Mutex<Vec<Vec<String>>>>,
+        empty_diffs: HashSet<(String, String)>,
         ops: Option<OpLog>,
         /// Local bookmark names the repo reports for `jj bookmark list`.
         local_bookmarks: Vec<String>,
@@ -2670,6 +2983,8 @@ mod tests {
             (
                 Self {
                     push_calls: Arc::clone(&calls),
+                    push_batches: Arc::default(),
+                    empty_diffs: HashSet::new(),
                     ops: None,
                     local_bookmarks: Vec::new(),
                     push_state_output: String::new(),
@@ -2687,6 +3002,8 @@ mod tests {
             (
                 Self {
                     push_calls: Arc::clone(&calls),
+                    push_batches: Arc::default(),
+                    empty_diffs: HashSet::new(),
                     ops: Some(ops),
                     local_bookmarks: Vec::new(),
                     push_state_output: String::new(),
@@ -2724,6 +3041,20 @@ mod tests {
 
     impl crate::jj::runner::JjRunner for MockJjRunner {
         async fn run_jj(&self, args: &[&str]) -> Result<String, JjError> {
+            if args.starts_with(&["--ignore-working-copy", "diff"]) {
+                let base_json = args[3]
+                    .strip_prefix("heads(::")
+                    .unwrap()
+                    .split(" & ::")
+                    .next()
+                    .unwrap();
+                let base: String = serde_json::from_str(base_json).unwrap();
+                return Ok(if self.empty_diffs.contains(&(base, args[5].to_string())) {
+                    String::new()
+                } else {
+                    "changed-file\n".into()
+                });
+            }
             let mut output = String::new();
             if args[0] == "bookmark" && args[1] == "list" {
                 if args.contains(&"--all-remotes") {
@@ -2768,6 +3099,7 @@ mod tests {
                     .filter(|pair| pair[0] == "--bookmark")
                     .map(|pair| pair[1].to_string())
                     .collect();
+                self.push_batches.lock().unwrap().push(bookmarks.clone());
                 let remote = args
                     .iter()
                     .position(|a| *a == "--remote")

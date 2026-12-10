@@ -369,6 +369,27 @@ impl<R: JjRunner> Jj<R> {
         .await
     }
 
+    /// Check the three-dot diff used by PRs. Ambiguous merge bases or missing
+    /// commits fail the check, so callers must fall back to ordered pushes.
+    pub async fn has_nonempty_pr_diff(&self, base: &str, head: &str) -> Result<bool, JjError> {
+        let base = serde_json::to_string(base).expect("string serialization");
+        let quoted_head = serde_json::to_string(head).expect("string serialization");
+        let merge_base = format!("heads(::{base} & ::{quoted_head})");
+        let output = self
+            .runner
+            .run_jj(&[
+                "--ignore-working-copy",
+                "diff",
+                "--from",
+                &merge_base,
+                "--to",
+                head,
+                "--name-only",
+            ])
+            .await?;
+        Ok(!output.trim().is_empty())
+    }
+
     /// Get the list of files changed by a specific commit.
     pub async fn get_diff_files(&self, commit_id: &str) -> Result<Vec<String>, JjError> {
         let output = self
@@ -767,6 +788,32 @@ mod tests {
     }
 
     // -- Integration tests with mock runner --
+
+    #[tokio::test]
+    async fn pr_diff_checks_use_the_merge_base_and_do_not_snapshot_the_working_copy() {
+        let jj = Jj::new(MockJjRunner {
+            handler: |args: &[&str]| {
+                assert_eq!(
+                    args,
+                    [
+                        "--ignore-working-copy",
+                        "diff",
+                        "--from",
+                        "heads(::\"base\" & ::\"head\")",
+                        "--to",
+                        "head",
+                        "--name-only"
+                    ]
+                );
+                Ok("a.txt\n".into())
+            },
+        });
+        assert!(jj.has_nonempty_pr_diff("base", "head").await.unwrap());
+        let jj = Jj::new(MockJjRunner {
+            handler: |_: &[&str]| Ok(String::new()),
+        });
+        assert!(!jj.has_nonempty_pr_diff("base", "head").await.unwrap());
+    }
 
     #[tokio::test]
     async fn push_states_skip_only_normal_tracked_matching_targets() {

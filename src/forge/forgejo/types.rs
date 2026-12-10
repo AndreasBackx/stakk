@@ -33,6 +33,23 @@ pub struct RefDto {
     pub ref_name: String,
 }
 
+/// The stronger wire contract needed only for optional batch-safety checks.
+/// A forge missing these fields can still use normal lookup and serial push.
+#[derive(Debug, Deserialize)]
+pub struct PrBranchDto {
+    pub number: u64,
+    pub head: PrBranchRefDto,
+    pub base: PrBranchRefDto,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PrBranchRefDto {
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    pub sha: String,
+    pub repo_id: u64,
+}
+
 /// An issue comment. Pull requests are issues in the Gitea data model, so
 /// PR comments come from the `/issues/` routes.
 #[derive(Debug, Deserialize)]
@@ -82,6 +99,13 @@ mod tests {
     const ISSUE_COMMENTS: &str = include_str!("fixtures/issue_comments.json");
     /// A 404 body, verbatim.
     const ERROR_NOT_FOUND: &str = include_str!("fixtures/error_not_found.json");
+
+    #[test]
+    fn batch_safety_fields_do_not_tighten_normal_pr_lookup_parsing() {
+        let json = r#"{"number":1,"html_url":"https://example.com/pull/1","title":"feature","head":{"ref":"head"},"base":{"ref":"main"}}"#;
+        assert!(serde_json::from_str::<PullRequestDto>(json).is_ok());
+        assert!(serde_json::from_str::<PrBranchDto>(json).is_err());
+    }
 
     #[test]
     fn pull_request_reads_the_nested_head_and_base_refs() {

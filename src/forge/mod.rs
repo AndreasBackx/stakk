@@ -153,6 +153,17 @@ pub struct ForgeStack {
     pub open_pr_numbers: Vec<u64>,
 }
 
+/// Live branch targets used to guard publication against empty PR diffs.
+#[derive(Debug, Clone)]
+pub struct PrBranchState {
+    pub number: u64,
+    pub head: String,
+    pub head_commit: String,
+    pub head_in_repo: bool,
+    pub base: String,
+    pub base_commit: String,
+}
+
 /// A comment on a pull request.
 #[derive(Debug, Clone)]
 pub struct Comment {
@@ -175,6 +186,11 @@ pub struct CreatePrParams {
 /// All methods return forge-agnostic types. Implementations handle the
 /// translation to/from forge-specific APIs.
 pub trait Forge: Send + Sync {
+    /// Branch snapshots for all open PRs, including those outside a submission.
+    fn get_open_pr_branches(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<PrBranchState>, ForgeError>> + Send;
+
     /// Find an open PR with the given head branch.
     fn find_pr_for_branch(
         &self,

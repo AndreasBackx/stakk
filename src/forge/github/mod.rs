@@ -10,6 +10,7 @@ use super::CreatePrParams;
 use super::Forge;
 use super::ForgeError;
 use super::ForgeStack;
+use super::PrBranchState;
 use super::PullRequest;
 
 /// GitHub implementation of the `Forge` trait.
@@ -60,6 +61,39 @@ impl GitHubForge {
 }
 
 impl Forge for GitHubForge {
+    async fn get_open_pr_branches(&self) -> Result<Vec<PrBranchState>, ForgeError> {
+        let page = self
+            .client
+            .pulls(&self.owner, &self.repo)
+            .list()
+            .state(octocrab::params::State::Open)
+            .per_page(100)
+            .send()
+            .await
+            .map_err(map_octocrab_error)?;
+        let prs = self
+            .client
+            .all_pages(page)
+            .await
+            .map_err(map_octocrab_error)?;
+        let full_name = format!("{}/{}", self.owner, self.repo);
+        Ok(prs
+            .into_iter()
+            .map(|pr| PrBranchState {
+                number: pr.number,
+                head_in_repo: pr
+                    .head
+                    .repo
+                    .as_ref()
+                    .is_some_and(|repo| repo.full_name.as_deref() == Some(full_name.as_str())),
+                head: pr.head.ref_field,
+                head_commit: pr.head.sha,
+                base: pr.base.ref_field,
+                base_commit: pr.base.sha,
+            })
+            .collect())
+    }
+
     async fn find_pr_for_branch(&self, head: &str) -> Result<Option<PullRequest>, ForgeError> {
         let qualified_head = format!("{}:{head}", self.owner);
         let pulls = self
