@@ -22,6 +22,7 @@ use self::types::SegmentCommit;
 use crate::error::StakkError;
 use crate::jj::Jj;
 use crate::jj::runner::JjRunner;
+use crate::jj::types::LogEntry;
 
 /// Result of traversing from one bookmark toward trunk.
 struct TraversalResult {
@@ -45,6 +46,15 @@ pub async fn build_change_graph<R: JjRunner>(
     heads_revset: &str,
 ) -> Result<ChangeGraph, StakkError> {
     let bookmarks = jj.get_my_bookmarks(bookmarks_revset).await?;
+    let heads = jj.get_heads(heads_revset).await?;
+    let mut start_ids: Vec<String> = bookmarks
+        .iter()
+        .map(|bookmark| bookmark.commit_id.clone())
+        .chain(heads.iter().map(|head| head.commit_id.clone()))
+        .collect();
+    start_ids.sort_unstable();
+    start_ids.dedup();
+    let changes = jj.get_graph_changes(&start_ids).await?;
 
     // Collect user bookmark names so traversal can filter out non-user
     // bookmarks that appear on commits (e.g. bookmarks from other users).
@@ -64,12 +74,11 @@ pub async fn build_change_graph<R: JjRunner>(
 
         let result = traverse_and_discover_segments(
             &bookmark.commit_id,
-            jj,
+            &changes,
             &fully_collected,
             &mut tainted_change_ids,
             &user_bookmark_names,
-        )
-        .await?;
+        );
 
         if result.excluded {
             excluded_bookmarks.push(bookmark.name.clone());
@@ -88,7 +97,6 @@ pub async fn build_change_graph<R: JjRunner>(
     let bookmarked_commit_ids: HashSet<String> =
         bookmarks.iter().map(|b| b.commit_id.clone()).collect();
 
-    let heads = jj.get_heads(heads_revset).await?;
     for head in &heads {
         // Skip heads that are at a bookmarked commit (already traversed).
         if bookmarked_commit_ids.contains(&head.commit_id) {
@@ -101,12 +109,11 @@ pub async fn build_change_graph<R: JjRunner>(
 
         let result = traverse_and_discover_segments(
             &head.commit_id,
-            jj,
+            &changes,
             &fully_collected,
             &mut tainted_change_ids,
             &user_bookmark_names,
-        )
-        .await?;
+        );
 
         if result.excluded {
             excluded_heads.push(ExcludedHead {
@@ -199,112 +206,97 @@ fn integrate_traversal_result(
 /// Traverse from a starting commit toward trunk, discovering segments along the
 /// way.
 ///
-/// Fetches commits in pages of 100. At each commit, checks for local bookmarks
-/// to determine segment boundaries. Stops when:
+/// Walks the prefetched parent links, checking local bookmarks to determine
+/// segment boundaries. Stops when:
 /// - hitting a commit whose bookmark was already fully collected
 /// - reaching trunk (no more commits in the revset)
 /// - encountering a merge commit (taints this traversal)
 ///
 /// `start_commit_id` is the commit to begin traversal from (a bookmark target
 /// or an unbookmarked head).
-async fn traverse_and_discover_segments<R: JjRunner>(
+fn traverse_and_discover_segments(
     start_commit_id: &str,
-    jj: &Jj<R>,
+    changes: &HashMap<String, LogEntry>,
     fully_collected: &HashSet<String>,
     tainted_change_ids: &mut HashSet<String>,
     user_bookmark_names: &HashSet<String>,
-) -> Result<TraversalResult, StakkError> {
+) -> TraversalResult {
     let mut segments: Vec<BookmarkSegment> = Vec::new();
     let mut current_segment: Option<BookmarkSegment> = None;
-    let mut last_seen_commit: Option<String> = None;
     let mut already_seen_change_id: Option<String> = None;
     let mut seen_change_ids: Vec<String> = Vec::new();
 
-    'page_loop: loop {
-        let changes = jj
-            .get_branch_changes_paginated("trunk()", start_commit_id, last_seen_commit.as_deref())
-            .await?;
+    let mut next_commit_id = Some(start_commit_id);
+    while let Some(change) = next_commit_id.and_then(|id| changes.get(id)) {
+        seen_change_ids.push(change.change_id.clone());
 
-        if changes.is_empty() {
-            break;
+        // Detect merge commits or already-tainted changes.
+        if change.parents.len() > 1 || tainted_change_ids.contains(&change.change_id) {
+            for id in &seen_change_ids {
+                tainted_change_ids.insert(id.clone());
+            }
+            return TraversalResult {
+                segments: Vec::new(),
+                already_seen_change_id: None,
+                excluded: true,
+            };
         }
 
-        for change in &changes {
-            seen_change_ids.push(change.change_id.clone());
+        // Filter to only user-owned bookmarks on this commit.
+        let user_bookmarks: Vec<String> = change
+            .local_bookmark_names
+            .iter()
+            .filter(|name| user_bookmark_names.contains(*name))
+            .cloned()
+            .collect();
 
-            // Detect merge commits or already-tainted changes.
-            if change.parents.len() > 1 || tainted_change_ids.contains(&change.change_id) {
-                for id in &seen_change_ids {
-                    tainted_change_ids.insert(id.clone());
-                }
-                return Ok(TraversalResult {
-                    segments: Vec::new(),
-                    already_seen_change_id: None,
-                    excluded: true,
-                });
+        // Check if this commit has user bookmarks (segment boundary).
+        if !user_bookmarks.is_empty() {
+            // Finish current segment if any.
+            if let Some(seg) = current_segment.take() {
+                segments.push(seg);
             }
 
-            // Filter to only user-owned bookmarks on this commit.
-            let user_bookmarks: Vec<String> = change
-                .local_bookmark_names
+            // Check if any bookmark on this change was already collected.
+            if user_bookmarks
                 .iter()
-                .filter(|name| user_bookmark_names.contains(*name))
-                .cloned()
-                .collect();
-
-            // Check if this commit has user bookmarks (segment boundary).
-            if !user_bookmarks.is_empty() {
-                // Finish current segment if any.
-                if let Some(seg) = current_segment.take() {
-                    segments.push(seg);
-                }
-
-                // Check if any bookmark on this change was already collected.
-                if user_bookmarks
-                    .iter()
-                    .any(|name| fully_collected.contains(name))
-                {
-                    already_seen_change_id = Some(change.change_id.clone());
-                    break 'page_loop;
-                }
-
-                // Start new segment.
-                current_segment = Some(BookmarkSegment {
-                    bookmark_names: user_bookmarks,
-                    change_id: change.change_id.clone(),
-                    commits: Vec::new(),
-                });
+                .any(|name| fully_collected.contains(name))
+            {
+                already_seen_change_id = Some(change.change_id.clone());
+                break;
             }
 
-            // Add commit to current segment. If no segment exists yet
-            // (unbookmarked head), start one with empty bookmark_names.
-            if current_segment.is_none() {
-                current_segment = Some(BookmarkSegment {
-                    bookmark_names: vec![],
-                    change_id: change.change_id.clone(),
-                    commits: Vec::new(),
-                });
-            }
-            if let Some(ref mut seg) = current_segment {
-                seg.commits.push(SegmentCommit {
-                    commit_id: change.commit_id.clone(),
-                    change_id: change.change_id.clone(),
-                    description: change.description.clone(),
-                    author: change.author.clone(),
-                    committer: change.committer.clone(),
-                    short_change_id: change.short_change_id.clone(),
-                    files: vec![],
-                    is_immutable: change.immutable,
-                    local_bookmark_names: change.local_bookmark_names.clone(),
-                });
-            }
+            // Start new segment.
+            current_segment = Some(BookmarkSegment {
+                bookmark_names: user_bookmarks,
+                change_id: change.change_id.clone(),
+                commits: Vec::new(),
+            });
         }
 
-        if changes.len() < 100 {
-            break; // Last page.
+        // Add commit to current segment. If no segment exists yet
+        // (unbookmarked head), start one with empty bookmark_names.
+        if current_segment.is_none() {
+            current_segment = Some(BookmarkSegment {
+                bookmark_names: vec![],
+                change_id: change.change_id.clone(),
+                commits: Vec::new(),
+            });
         }
-
-        last_seen_commit = changes.last().map(|c| c.commit_id.clone());
+        if let Some(ref mut seg) = current_segment {
+            seg.commits.push(SegmentCommit {
+                commit_id: change.commit_id.clone(),
+                change_id: change.change_id.clone(),
+                description: change.description.clone(),
+                author: change.author.clone(),
+                committer: change.committer.clone(),
+                short_change_id: change.short_change_id.clone(),
+                files: vec![],
+                is_immutable: change.immutable,
+                local_bookmark_names: change.local_bookmark_names.clone(),
+            });
+        }
+        next_commit_id = change.parents.first().map(String::as_str);
     }
 
     // Push final segment.
@@ -312,11 +304,11 @@ async fn traverse_and_discover_segments<R: JjRunner>(
         segments.push(seg);
     }
 
-    Ok(TraversalResult {
+    TraversalResult {
         segments,
         already_seen_change_id,
         excluded: false,
-    })
+    }
 }
 
 /// Fetch file lists in batches, deduplicating commits shared between stacks.
@@ -446,7 +438,39 @@ mod tests {
             &self,
             args: &[&str],
         ) -> impl std::future::Future<Output = Result<String, JjError>> + Send {
-            std::future::ready((self.handler)(args))
+            // These fixtures describe individual ancestry paths. Union their
+            // records to answer a batched query, just as jj does. Dedicated
+            // runner tests below and in jj/ pin the actual invocation count
+            // and pagination rather than this fixture adapter.
+            let result = if args[0] == "log"
+                && let Some(range) = args[2].strip_prefix("latest((trunk()..(")
+            {
+                let (ids, _) = range.split_once(")), ").unwrap();
+                let mut records = HashMap::new();
+                let mut error = None;
+                for id in ids.split(" | ") {
+                    let revset = format!("trunk()..{id}");
+                    match (self.handler)(&["log", "-r", &revset]) {
+                        Ok(output) => {
+                            for line in output.lines() {
+                                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                                records.insert(
+                                    record["commit"]["commit_id"].to_string(),
+                                    line.to_string(),
+                                );
+                            }
+                        }
+                        Err(err) => error = Some(err),
+                    }
+                }
+                match error {
+                    Some(error) => Err(error),
+                    None => Ok(records.into_values().collect::<Vec<_>>().join("\n")),
+                }
+            } else {
+                (self.handler)(args)
+            };
+            std::future::ready(result)
         }
     }
 
@@ -505,6 +529,58 @@ mod tests {
     }
 
     // -- Tests --
+
+    #[tokio::test]
+    async fn independent_branches_share_one_ancestry_query() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        struct Runner(AtomicUsize);
+        impl JjRunner for &Runner {
+            fn run_jj(&self, args: &[&str]) -> impl Future<Output = Result<String, JjError>> {
+                if args[0] == "bookmark" {
+                    assert!(!args.contains(&"--ignore-working-copy"));
+                    return std::future::ready(Ok([
+                        bookmark_json("a", "c_a", "ch_a"),
+                        bookmark_json("b", "c_b", "ch_b"),
+                    ]
+                    .join("\n")));
+                }
+                if let Some(files) = empty_file_lists(args) {
+                    return std::future::ready(Ok(files));
+                }
+                assert!(args.contains(&"--ignore-working-copy"));
+                if is_heads_query(args) {
+                    return std::future::ready(Ok(String::new()));
+                }
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut rows = Vec::new();
+                for name in ["a", "b"] {
+                    let id = format!("c_{name}");
+                    if args[2].contains(&id) {
+                        rows.push(log_entry_json(
+                            &id,
+                            &format!("ch_{name}"),
+                            &["trunk"],
+                            &[name],
+                        ));
+                    }
+                }
+                std::future::ready(Ok(rows.join("\n")))
+            }
+        }
+        let runner = Runner(AtomicUsize::new(0));
+        let graph = build_change_graph(
+            &Jj::new(&runner),
+            "mine() ~ immutable()",
+            "heads(mine() ~ immutable())",
+        )
+        .await
+        .unwrap();
+        assert_eq!(graph.stacks.len(), 2);
+        assert!(graph.adjacency_list.is_empty());
+        assert_eq!(runner.0.load(Ordering::SeqCst), 1);
+    }
 
     #[tokio::test]
     async fn shared_commit_file_lists_are_batched() {
@@ -773,13 +849,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(graph.stacks.len(), 0);
-        // bm_b excluded because its traversal hit a merge.
-        assert_eq!(graph.excluded_bookmarks, vec!["bm_b"]);
+        // Both bookmarks are excluded: the prefetched ancestry includes the
+        // merge itself as well as its descendant.
+        assert_eq!(graph.excluded_bookmarks, vec!["bm_b", "bm_a"]);
         assert!(graph.tainted_change_ids.contains("ch_a"));
         assert!(graph.tainted_change_ids.contains("ch_b"));
-
-        // bm_a is skipped in the outer loop because it's now tainted.
-        // The handler for c_a is never called separately.
     }
 
     /// When a second bookmark traverses and hits the tainted set, it should
@@ -1030,8 +1104,10 @@ mod tests {
                     return Ok(String::new());
                 }
 
-                // Should NOT be called for c_a because bm_a is already
-                // collected.
+                if revset.contains("c_a") {
+                    return Ok(log_entry_json("c_a", "ch_a", &["trunk_c"], &["bm_a"]));
+                }
+
                 panic!("unexpected revset: {revset}");
             },
         };
